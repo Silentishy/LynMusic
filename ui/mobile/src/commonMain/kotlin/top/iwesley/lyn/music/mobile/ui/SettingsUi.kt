@@ -7,7 +7,6 @@ import top.iwesley.lyn.music.core.model.uiText
 import top.iwesley.lyn.music.core.model.UiText
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,7 +70,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
@@ -80,8 +78,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
-import top.iwesley.lyn.music.resources.about_app_wechat_qr
-import org.jetbrains.compose.resources.imageResource
 import top.iwesley.lyn.music.core.model.AppStorageCategory
 import top.iwesley.lyn.music.core.model.AppDataLocationChangeMode
 import top.iwesley.lyn.music.core.model.AppThemeId
@@ -366,6 +362,7 @@ fun SettingsTab(
                         ) { detailModifier ->
                             when (navigation.section) {
                                 SettingsSection.General -> GeneralSettingsPane(
+                                    showPlayerToolbar = layoutProfile.isPhonePortrait,
                                     state = state,
                                     onSettingsIntent = onSettingsIntent,
                                     showHeading = false,
@@ -654,10 +651,36 @@ private fun HelpSettingsPane(
 }
 
 @Composable
+private fun GeneralSwitchCard(
+    title: String,
+    hint: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    MainShellElevatedCard(shape = RoundedCornerShape(28.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(18.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text(hint, style = MaterialTheme.typography.bodySmall, color = mainShellColors.secondaryText)
+            }
+            Switch(checked = checked, onCheckedChange = onCheckedChange, colors = SwitchDefaults.colors())
+        }
+    }
+}
+
+@Composable
 private fun GeneralSettingsPane(
     state: SettingsState,
     onSettingsIntent: (SettingsIntent) -> Unit,
     showHeading: Boolean,
+    showPlayerToolbar: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val shellColors = mainShellColors
@@ -730,6 +753,12 @@ private fun GeneralSettingsPane(
                 )
             }
         }
+        GeneralSwitchCard(
+            title = uiString(Res.string.volume_normalization_title),
+            hint = uiString(Res.string.volume_normalization_hint),
+            checked = state.volumeNormalization,
+            onCheckedChange = { onSettingsIntent(SettingsIntent.VolumeNormalizationChanged(it)) },
+        )
         if (showAutoOpenPlayerOnStartupSetting) {
             MainShellElevatedCard(shape = RoundedCornerShape(28.dp)) {
                 Row(
@@ -764,6 +793,11 @@ private fun GeneralSettingsPane(
                 }
             }
         }
+        GeneralSwitchCard(
+            title = uiString(Res.string.player_keep_screen_on_title),
+            hint = uiString(Res.string.player_keep_screen_on_hint),
+            checked = state.keepScreenOnInPlayer,
+        ) { onSettingsIntent(SettingsIntent.KeepScreenOnInPlayerChanged(it)) }
         if (showMacOsWindowCloseBehaviorSetting) {
             MainShellElevatedCard(shape = RoundedCornerShape(28.dp)) {
                 Row(
@@ -799,38 +833,18 @@ private fun GeneralSettingsPane(
             }
         }
         if (showDesktopLyricsSetting) {
-            MainShellElevatedCard(shape = RoundedCornerShape(28.dp)) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(18.dp),
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = uiString(Res.string.desktop_lyrics_settings_title),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = uiString(Res.string.desktop_lyrics_settings_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = shellColors.secondaryText,
-                        )
-                    }
-                    Switch(
-                        checked = state.showDesktopLyrics,
-                        onCheckedChange = { enabled ->
-                            onSettingsIntent(SettingsIntent.ShowDesktopLyricsChanged(enabled))
-                        },
-                        colors = SwitchDefaults.colors(),
-                    )
-                }
-            }
+            GeneralSwitchCard(
+                title = uiString(Res.string.desktop_lyrics_settings_title),
+                hint = uiString(Res.string.desktop_lyrics_settings_hint),
+                checked = state.showDesktopLyrics,
+            ) { onSettingsIntent(SettingsIntent.ShowDesktopLyricsChanged(it)) }
+        }
+        if (currentPlatformDescriptor.capabilities.supportsNotificationLyrics) {
+            GeneralSwitchCard(
+                title = uiString(Res.string.notification_lyrics_settings_title),
+                hint = uiString(Res.string.notification_lyrics_settings_hint),
+                checked = state.showNotificationLyrics,
+            ) { onSettingsIntent(SettingsIntent.ShowNotificationLyricsChanged(it)) }
         }
         if (showMenuBarLyricsControlsSetting) {
             MainShellElevatedCard(shape = RoundedCornerShape(28.dp)) {
@@ -1013,6 +1027,11 @@ private fun GeneralSettingsPane(
                         }
                     }
                 }
+            }
+        }
+        if (showPlayerToolbar) {
+            PlayerToolbarSettings(state.playerToolbar) { toolbar ->
+                onSettingsIntent(SettingsIntent.PlayerToolbarChanged(toolbar))
             }
         }
         if (showNavidromeAudioQualitySetting) {
@@ -2589,27 +2608,6 @@ private fun AboutAppLinkFieldRow(
             color = MaterialTheme.colorScheme.primary,
             fontFamily = FontFamily.Monospace,
             modifier = Modifier.clickable { uriHandler.openUri(url) },
-        )
-    }
-}
-
-@Composable
-private fun AboutAppQrImage(
-    modifier: Modifier = Modifier,
-) {
-    val shellColors = mainShellColors
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(22.dp))
-            .background(Color.White)
-            .border(1.dp, shellColors.cardBorder, RoundedCornerShape(22.dp))
-            .padding(12.dp),
-    ) {
-        Image(
-            bitmap = imageResource(Res.drawable.about_app_wechat_qr),
-            contentDescription = uiString(Res.string.about_wechat_qr_code),
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize(),
         )
     }
 }

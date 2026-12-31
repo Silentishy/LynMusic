@@ -11,6 +11,8 @@
     <string name="about_app_title">About LynMusic</string>
     <string name="about_device_title">About this device</string>
     <string name="common_account">Account</string>
+    <string name="track_play_next">Play next</string>
+    <string name="track_play_next_completed">Set to play next</string>
     <string name="favorites_add_track">Add to favorites</string>
     <string name="playlist_add_track">Add to playlist</string>
     <string name="lyrics_search_ready_hint">Adjust the search fields and click Search. Results will appear here.</string>
@@ -223,7 +225,6 @@ WAN: %2$s</string>
     <string name="playlist_save_action">Save to playlist</string>
     <string name="source_scan_failed_status">Scan failed</string>
     <string name="source_scan_success_status">Scan successful</string>
-    <string name="about_wechat_follow_hint">Scan the QR code to follow updates and join the conversation.</string>
     <string name="common_search">Search</string>
     <string name="lyrics_search_fields_title">Search fields</string>
     <string name="lyrics_search_action">Search lyrics</string>
@@ -292,8 +293,6 @@ WAN: %2$s</string>
     <string name="import_view_failures">View failures</string>
     <string name="offline_waiting_summary">%1$s · Waiting</string>
     <string name="source_wan_address_summary">WAN: %1$s</string>
-    <string name="about_wechat_account">WeChat official account</string>
-    <string name="about_wechat_qr_code">WeChat QR code</string>
     <string name="lyrics_word_synced_label">Word-synced lyrics</string>
     <string name="lyrics_workflow_candidates_title">Workflow song candidates</string>
     <string name="library_empty_title">Your library is empty</string>

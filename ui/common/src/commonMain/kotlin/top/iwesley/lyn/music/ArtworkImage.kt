@@ -7,6 +7,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +50,7 @@ object ArtworkDecodeSize {
     const val Preview: Int = 1024
     const val Player: Int = 1536
     const val Palette: Int = 768
+    const val BackgroundBlur: Int = 192
 }
 
 internal data class LynArtworkModel(
@@ -161,7 +164,7 @@ fun LynArtworkImage(
     retainPreviousWhileLoading: Boolean = false,
 ) {
     val cacheKey = remember(artworkBytes, maxDecodeSizePx) {
-        artworkBytes?.let { bytes -> "lyn-artwork-bytes:${bytes.stableContentHash()}:$maxDecodeSizePx" }
+        artworkBytes?.let { bytes -> "${bytes.artworkBytesCacheKeyPrefix()}:$maxDecodeSizePx" }
     }
     LynArtworkAsyncImage(
         data = artworkBytes,
@@ -228,7 +231,7 @@ private fun LynArtworkAsyncImage(
 ) {
     val context = LocalPlatformContext.current
     val fallbackPainter = painterResource(Res.drawable.default_cover)
-    var lastSuccessPainter by remember { mutableStateOf<Painter?>(null) }
+    var lastSuccessPainter by rememberLastSuccessPainter(data, targetPending)
     if (data == null) {
         val displayPainter = lastSuccessPainter
             .takeIf { retainPreviousWhileLoading && targetPending }
@@ -283,6 +286,15 @@ private fun LynArtworkAsyncImage(
             colorFilter = colorFilter,
         )
     }
+}
+
+@Composable
+internal fun rememberLastSuccessPainter(data: Any?, targetPending: Boolean): MutableState<Painter?> {
+    val painter = remember { mutableStateOf<Painter?>(null) }
+    if (data == null && !targetPending && painter.value != null) {
+        SideEffect { painter.value = null }
+    }
+    return painter
 }
 
 internal fun resolveDisplayedArtworkPainter(
@@ -441,6 +453,7 @@ private fun shouldUseInitialArtworkTarget(
     if (parseEmbyCoverLocator(normalizedLocator) != null) return false
     if (parseFnMusicCoverLocator(normalizedLocator) != null) return false
     if (isIosArtworkCacheBackedLocator(normalizedLocator)) return false
+    if (normalizedLocator.startsWith("content://media/")) return false
     if (!cacheRemote) return true
     return !normalizedLocator.startsWith("http://", ignoreCase = true) &&
         !normalizedLocator.startsWith("https://", ignoreCase = true)
@@ -501,10 +514,10 @@ internal fun buildLynArtworkCacheKey(
 
 internal expect fun coilArtworkData(target: String): String
 
-private fun ByteArray.stableContentHash(): String {
+internal fun ByteArray.artworkBytesCacheKeyPrefix(): String {
     var hash = 14695981039346656037uL
     forEach { byte ->
         hash = (hash xor byte.toUByte().toULong()) * 1099511628211uL
     }
-    return hash.toString(16).padStart(16, '0')
+    return "lyn-artwork-bytes:" + hash.toString(16).padStart(16, '0')
 }

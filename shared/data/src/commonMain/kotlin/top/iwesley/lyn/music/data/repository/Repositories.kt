@@ -1,5 +1,6 @@
 package top.iwesley.lyn.music.data.repository
 
+import top.iwesley.lyn.music.core.model.ReplayGainInfo
 import top.iwesley.lyn.music.core.model.ArtworkWritePolicy
 import top.iwesley.lyn.music.core.model.ArtworkCacheResult
 
@@ -39,11 +40,14 @@ import top.iwesley.lyn.music.core.model.AudioTagSnapshot
 import top.iwesley.lyn.music.core.model.ArtworkCacheStore
 import top.iwesley.lyn.music.core.model.Artist
 import top.iwesley.lyn.music.core.model.AutoOpenPlayerOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.KeepScreenOnInPlayerPreferencesStore
 import top.iwesley.lyn.music.core.model.AutoPlayOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.VolumeNormalizationPreferencesStore
 import top.iwesley.lyn.music.core.model.AppDisplayPreferencesStore
 import top.iwesley.lyn.music.core.model.AppDisplayScalePreset
 import top.iwesley.lyn.music.core.model.CompactPlayerLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.DesktopLyricsPreferencesStore
+import top.iwesley.lyn.music.core.model.NotificationLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.DesktopVlcPreferencesStore
 import top.iwesley.lyn.music.core.model.DiagnosticLogger
 import top.iwesley.lyn.music.core.model.ImportIndexState
@@ -92,6 +96,8 @@ import top.iwesley.lyn.music.core.model.OfflineDownloadGateway
 import top.iwesley.lyn.music.core.model.PlaybackDecoderPreferencesStore
 import top.iwesley.lyn.music.core.model.PlayerArtworkStyle
 import top.iwesley.lyn.music.core.model.PlayerArtworkStylePreferencesStore
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferencesStore
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferences
 import top.iwesley.lyn.music.core.model.PlaylistDetail
 import top.iwesley.lyn.music.core.model.PlaylistSummary
 import top.iwesley.lyn.music.core.model.RequestMethod
@@ -112,14 +118,18 @@ import top.iwesley.lyn.music.core.model.UnsupportedAudioTagGateway
 import top.iwesley.lyn.music.core.model.UnsupportedOfflineDownloadGateway
 import top.iwesley.lyn.music.core.model.UnsupportedAppDisplayPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedAutoOpenPlayerOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedKeepScreenOnInPlayerPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedAutoPlayOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedVolumeNormalizationPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedCompactPlayerLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedDesktopLyricsPreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedNotificationLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedMenuBarLyricsControlsPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedNavidromeAudioQualityPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedSameNameLyricsFileGateway
 import top.iwesley.lyn.music.core.model.UnsupportedPlaybackDecoderPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedPlayerArtworkStylePreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedPlayerToolbarPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedWindowClosePreferencesStore
 import top.iwesley.lyn.music.core.model.WebDavSourceDraft
 import top.iwesley.lyn.music.core.model.WindowClosePreferencesStore
@@ -240,6 +250,8 @@ interface TrackPlaybackStatsRepository {
 }
 
 interface ImportSourceRepository {
+    val mediaStore: MediaStoreIndex? get() = null
+    suspend fun requestMediaStorePermission(): Boolean = false
     fun observeSources(): Flow<List<SourceWithStatus>>
     suspend fun importLocalFolder(): Result<ImportScanSummary?>
     suspend fun importLocalFolder(progressSink: ImportScanProgressSink): Result<ImportScanSummary?> {
@@ -583,7 +595,7 @@ data class AppliedLyricsResult(
     val version: String? = document?.let(::lyricsVersion),
 )
 
-interface SettingsRepository {
+interface SettingsRepository : PlayerToolbarPreferencesStore {
     val appLanguage: StateFlow<AppLanguage> get() = AppLanguageRuntime.appLanguage
     suspend fun setAppLanguage(language: AppLanguage) { AppLanguageRuntime.select(language) }
 
@@ -591,9 +603,12 @@ interface SettingsRepository {
     val useSambaCache: StateFlow<Boolean>
     val showCompactPlayerLyrics: StateFlow<Boolean>
     val showDesktopLyrics: StateFlow<Boolean>
+    val showNotificationLyrics: StateFlow<Boolean>
     val showMenuBarLyricsControls: StateFlow<Boolean>
     val autoPlayOnStartup: StateFlow<Boolean>
+    val volumeNormalization: StateFlow<Boolean>
     val autoOpenPlayerOnStartup: StateFlow<Boolean>
+    val keepScreenOnInPlayer: StateFlow<Boolean>
     val minimizeWindowOnClose: StateFlow<Boolean>
     val appDisplayScalePreset: StateFlow<AppDisplayScalePreset>
     val navidromeWifiAudioQuality: StateFlow<NavidromeAudioQuality>
@@ -611,9 +626,12 @@ interface SettingsRepository {
     suspend fun setUseSambaCache(enabled: Boolean)
     suspend fun setShowCompactPlayerLyrics(enabled: Boolean)
     suspend fun setShowDesktopLyrics(enabled: Boolean)
+    suspend fun setShowNotificationLyrics(enabled: Boolean)
     suspend fun setShowMenuBarLyricsControls(enabled: Boolean)
     suspend fun setAutoPlayOnStartup(enabled: Boolean)
+    suspend fun setVolumeNormalization(enabled: Boolean)
     suspend fun setAutoOpenPlayerOnStartup(enabled: Boolean)
+    suspend fun setKeepScreenOnInPlayer(enabled: Boolean)
     suspend fun setMinimizeWindowOnClose(enabled: Boolean)
     suspend fun setAppDisplayScalePreset(preset: AppDisplayScalePreset)
     suspend fun setNavidromeWifiAudioQuality(quality: NavidromeAudioQuality)
@@ -688,7 +706,11 @@ class RoomImportSourceRepository(
     private val secureCredentialStore: SecureCredentialStore,
     private val offlineDownloadGateway: OfflineDownloadGateway = UnsupportedOfflineDownloadGateway,
     private val addressSelector: RemoteSourceAddressSelector = RemoteSourceAddressSelector(),
+    override val mediaStore: MediaStoreIndex? = null,
+    private val navidromeStats: NavidromePlaybackStatsSynchronizer? = null,
 ) : ImportSourceRepository {
+    override suspend fun requestMediaStorePermission(): Boolean = gateway.requestMediaStorePermission()
+
     private val navidromeScanLocks = mutableMapOf<String, Mutex>()
     private val navidromeScanLocksMutex = Mutex()
 
@@ -1810,8 +1832,13 @@ class RoomImportSourceRepository(
                 }
                 return@runCatching rescanNavidromeSource(source, progressSink)
             }
+            if (source.type == ImportSourceType.MEDIA_STORE) {
+                requestMediaStorePermission()
+                return@runCatching checkNotNull(mediaStore).sync(progressSink)
+            }
             val summary = runScan(source.copy(lastScannedAt = now()), progressSink) {
                 when (source.type) {
+                    ImportSourceType.MEDIA_STORE -> error("MediaStore uses its own index")
                     ImportSourceType.LOCAL_FOLDER -> gateway.scanLocalFolder(
                         selection = LocalFolderSelection(
                             label = source.label,
@@ -1919,8 +1946,14 @@ class RoomImportSourceRepository(
         return runCatching {
             val source = database.importSourceDao().getById(sourceId)?.toDomain()
                 ?: error("Source $sourceId does not exist.")
-            database.importSourceDao().upsert(source.copy(enabled = enabled).toEntity())
+            if (source.type == ImportSourceType.MEDIA_STORE) {
+                checkNotNull(mediaStore).setEnabled(enabled)
+                return@runCatching
+            }
+            val updated = source.copy(enabled = enabled).toEntity()
+            database.importSourceDao().upsert(updated)
             rebuildLibrarySummaries()
+            if (enabled && !source.enabled) navidromeStats?.schedule(updated)
         }
     }
 
@@ -1928,6 +1961,10 @@ class RoomImportSourceRepository(
         return runCatching {
             val source = database.importSourceDao().getById(sourceId)?.toDomain()
                 ?: error("Source $sourceId does not exist.")
+            if (source.type == ImportSourceType.MEDIA_STORE) {
+                checkNotNull(mediaStore).delete { deleteSourceRecords(source.id) }
+                return@runCatching
+            }
             database.offlineDownloadDao().getBySourceId(source.id)
                 .mapNotNull { it.localMediaLocator }
                 .forEach { locator -> offlineDownloadGateway.delete(locator) }
@@ -1937,18 +1974,25 @@ class RoomImportSourceRepository(
                 secureCredentialStore.remove(fnMusicAccessCodeCredentialKey(source.id))
                 FnMusicSessions.invalidate(source.id)
             }
-            database.favoriteTrackDao().deleteBySourceId(source.id)
-            cleanupPlaylistsForDeletedSource(source.id)
-            database.trackPlaybackStatsDao().deleteBySourceId(source.id)
-            database.trackDao().deleteBySourceId(source.id)
-            database.lyricsCacheDao().deleteByTrackIdPrefix(trackIdPrefix(source.id))
-            database.lyricsOffsetDao().deleteByPrefix(trackIdPrefix(source.id))
-            LyricsChanges.publish(null)
-            database.importIndexStateDao().deleteBySourceId(source.id)
-            database.importSourceDao().deleteById(source.id)
-            addressSelector.invalidate(source.id)
-            rebuildLibrarySummaries()
+            deleteSourceRecords(source.id)
         }
+    }
+
+    private suspend fun deleteSourceRecords(sourceId: String) {
+        database.favoriteTrackDao().deleteBySourceId(sourceId)
+        cleanupPlaylistsForDeletedSource(sourceId)
+        database.immediateWriteTransaction {
+            database.trackPlaybackStatsDao().deleteBySourceId(sourceId)
+            database.albumPlaybackStatsDao().deleteBySourceId(sourceId)
+            database.trackDao().deleteBySourceId(sourceId)
+        }
+        database.lyricsCacheDao().deleteByTrackIdPrefix(trackIdPrefix(sourceId))
+        database.lyricsOffsetDao().deleteByPrefix(trackIdPrefix(sourceId))
+        LyricsChanges.publish(null)
+        database.importIndexStateDao().deleteBySourceId(sourceId)
+        database.importSourceDao().deleteById(sourceId)
+        addressSelector.invalidate(sourceId)
+        rebuildLibrarySummaries()
     }
 
     private suspend fun cleanupPlaylistsForDeletedSource(sourceId: String) {
@@ -2537,12 +2581,15 @@ class RoomImportSourceRepository(
             val report = scan(batchSink) {
                 database.importTrackStageDao().deleteByScanId(scanId)
             }
-            return persistStagedScanWithProgress(
-                source = source.copy(lastScannedAt = scannedAt),
+            val indexed = source.copy(lastScannedAt = scannedAt)
+            val summary = persistStagedScanWithProgress(
+                source = indexed,
                 report = report,
                 scanId = scanId,
                 progressSink = progressSink,
             )
+            navidromeStats?.schedule(indexed.toEntity(), report.navidromeStats, scannedAt)
+            return summary
         } catch (throwable: Throwable) {
             database.importTrackStageDao().deleteBySourceId(source.id)
             persistScanFailure(source.id, throwable)
@@ -2621,7 +2668,11 @@ class RoomImportSourceRepository(
                         bitDepth,
                         samplingRate,
                         bitRate,
-                        channelCount
+                        channelCount,
+                        replayGainTrackGain,
+                        replayGainTrackPeak,
+                        replayGainAlbumGain,
+                        replayGainAlbumPeak
                     )
                     SELECT
                         id,
@@ -2643,7 +2694,11 @@ class RoomImportSourceRepository(
                         bitDepth,
                         samplingRate,
                         bitRate,
-                        channelCount
+                        channelCount,
+                        replayGainTrackGain,
+                        replayGainTrackPeak,
+                        replayGainAlbumGain,
+                        replayGainAlbumPeak
                     FROM import_track_stage
                     WHERE scanId = ? AND sourceId = ?
                     """.trimIndent(),
@@ -2706,43 +2761,45 @@ class RoomImportSourceRepository(
         }
     }
 
-    private suspend fun rebuildLibrarySummaries() {
-        val enabledSourceIds = database.importSourceDao().getAll()
-            .asSequence()
-            .filter { it.isLocalIndexedEnabled() }
-            .map { it.id }
-            .toList()
-        database.artistDao().deleteAll()
-        database.albumDao().deleteAll()
-        if (enabledSourceIds.isEmpty()) return
+    private suspend fun rebuildLibrarySummaries() = database.rebuildIndexedSummaries()
+}
 
-        val artistEntities = database.trackDao()
-            .getArtistSummariesBySourceIds(enabledSourceIds)
-            .map { row ->
-                ArtistEntity(
-                    id = artistIdFor(row.name),
-                    name = row.name,
-                    trackCount = row.trackCount,
-                )
-            }
+internal suspend fun LynMusicDatabase.rebuildIndexedSummaries() {
+    val enabledSourceIds = importSourceDao().getAll()
+        .asSequence()
+        .filter { it.isLocalIndexedEnabled() }
+        .map { it.id }
+        .toList()
+    artistDao().deleteAll()
+    albumDao().deleteAll()
+    if (enabledSourceIds.isEmpty()) return
 
-        val albumEntities = database.trackDao()
-            .getAlbumSummariesBySourceIds(enabledSourceIds)
-            .map { row ->
-                AlbumEntity(
-                    id = row.id,
-                    title = row.title,
-                    artistName = row.artistName,
-                    trackCount = row.trackCount,
-                )
-            }
-
-        if (artistEntities.isNotEmpty()) {
-            database.artistDao().upsertAll(artistEntities)
+    val artistEntities = trackDao()
+        .getArtistSummariesBySourceIds(enabledSourceIds)
+        .map { row ->
+            ArtistEntity(
+                id = artistIdFor(row.name),
+                name = row.name,
+                trackCount = row.trackCount,
+            )
         }
-        if (albumEntities.isNotEmpty()) {
-            database.albumDao().upsertAll(albumEntities)
+
+    val albumEntities = trackDao()
+        .getAlbumSummariesBySourceIds(enabledSourceIds)
+        .map { row ->
+            AlbumEntity(
+                id = row.id,
+                title = row.title,
+                artistName = row.artistName,
+                trackCount = row.trackCount,
+            )
         }
+
+    if (artistEntities.isNotEmpty()) {
+        artistDao().upsertAll(artistEntities)
+    }
+    if (albumEntities.isNotEmpty()) {
+        albumDao().upsertAll(albumEntities)
     }
 }
 
@@ -2756,12 +2813,18 @@ class DefaultSettingsRepository(
         UnsupportedCompactPlayerLyricsPreferencesStore,
     private val desktopLyricsPreferencesStore: DesktopLyricsPreferencesStore =
         UnsupportedDesktopLyricsPreferencesStore,
+    private val notificationLyricsPreferencesStore: NotificationLyricsPreferencesStore =
+        UnsupportedNotificationLyricsPreferencesStore,
     private val menuBarLyricsControlsPreferencesStore: MenuBarLyricsControlsPreferencesStore =
         UnsupportedMenuBarLyricsControlsPreferencesStore,
     private val autoPlayOnStartupPreferencesStore: AutoPlayOnStartupPreferencesStore =
         UnsupportedAutoPlayOnStartupPreferencesStore,
+    private val volumeNormalizationPreferencesStore: VolumeNormalizationPreferencesStore =
+        UnsupportedVolumeNormalizationPreferencesStore,
     private val autoOpenPlayerOnStartupPreferencesStore: AutoOpenPlayerOnStartupPreferencesStore =
         UnsupportedAutoOpenPlayerOnStartupPreferencesStore,
+    private val keepScreenOnInPlayerPreferencesStore: KeepScreenOnInPlayerPreferencesStore =
+        UnsupportedKeepScreenOnInPlayerPreferencesStore,
     private val windowClosePreferencesStore: WindowClosePreferencesStore =
         UnsupportedWindowClosePreferencesStore,
     private val navidromeAudioQualityPreferencesStore: NavidromeAudioQualityPreferencesStore =
@@ -2770,6 +2833,8 @@ class DefaultSettingsRepository(
         UnsupportedPlaybackDecoderPreferencesStore,
     private val playerArtworkStylePreferencesStore: PlayerArtworkStylePreferencesStore =
         UnsupportedPlayerArtworkStylePreferencesStore,
+    private val playerToolbarPreferencesStore: PlayerToolbarPreferencesStore =
+        UnsupportedPlayerToolbarPreferencesStore,
 ) : SettingsRepository {
     override val lyricsSources: Flow<List<LyricsSourceDefinition>> = combine(
         database.lyricsSourceConfigDao().observeAll(),
@@ -2783,12 +2848,18 @@ class DefaultSettingsRepository(
         compactPlayerLyricsPreferencesStore.showCompactPlayerLyrics
     override val showDesktopLyrics: StateFlow<Boolean> =
         desktopLyricsPreferencesStore.showDesktopLyrics
+    override val showNotificationLyrics: StateFlow<Boolean> =
+        notificationLyricsPreferencesStore.showNotificationLyrics
     override val showMenuBarLyricsControls: StateFlow<Boolean> =
         menuBarLyricsControlsPreferencesStore.showMenuBarLyricsControls
     override val autoPlayOnStartup: StateFlow<Boolean> =
         autoPlayOnStartupPreferencesStore.autoPlayOnStartup
+    override val volumeNormalization: StateFlow<Boolean> =
+        volumeNormalizationPreferencesStore.volumeNormalization
     override val autoOpenPlayerOnStartup: StateFlow<Boolean> =
         autoOpenPlayerOnStartupPreferencesStore.autoOpenPlayerOnStartup
+    override val keepScreenOnInPlayer: StateFlow<Boolean> =
+        keepScreenOnInPlayerPreferencesStore.keepScreenOnInPlayer
     override val minimizeWindowOnClose: StateFlow<Boolean> =
         windowClosePreferencesStore.minimizeWindowOnClose
     override val appDisplayScalePreset: StateFlow<AppDisplayScalePreset> =
@@ -2801,6 +2872,7 @@ class DefaultSettingsRepository(
         playbackDecoderPreferencesStore.useAndroidExtensionDecoder
     override val playerArtworkStyle: StateFlow<PlayerArtworkStyle> =
         playerArtworkStylePreferencesStore.playerArtworkStyle
+    override val playerToolbar: StateFlow<PlayerToolbarPreferences> = playerToolbarPreferencesStore.playerToolbar
     override val selectedTheme: StateFlow<AppThemeId> = themePreferencesStore.selectedTheme
     override val customThemeTokens: StateFlow<AppThemeTokens> = themePreferencesStore.customThemeTokens
     override val textPalettePreferences: StateFlow<AppThemeTextPalettePreferences> = themePreferencesStore.textPalettePreferences
@@ -2845,6 +2917,10 @@ class DefaultSettingsRepository(
         desktopLyricsPreferencesStore.setShowDesktopLyrics(enabled)
     }
 
+    override suspend fun setShowNotificationLyrics(enabled: Boolean) {
+        notificationLyricsPreferencesStore.setShowNotificationLyrics(enabled)
+    }
+
     override suspend fun setShowMenuBarLyricsControls(enabled: Boolean) {
         menuBarLyricsControlsPreferencesStore.setShowMenuBarLyricsControls(enabled)
     }
@@ -2853,8 +2929,16 @@ class DefaultSettingsRepository(
         autoPlayOnStartupPreferencesStore.setAutoPlayOnStartup(enabled)
     }
 
+    override suspend fun setVolumeNormalization(enabled: Boolean) {
+        volumeNormalizationPreferencesStore.setVolumeNormalization(enabled)
+    }
+
     override suspend fun setAutoOpenPlayerOnStartup(enabled: Boolean) {
         autoOpenPlayerOnStartupPreferencesStore.setAutoOpenPlayerOnStartup(enabled)
+    }
+
+    override suspend fun setKeepScreenOnInPlayer(enabled: Boolean) {
+        keepScreenOnInPlayerPreferencesStore.setKeepScreenOnInPlayer(enabled)
     }
 
     override suspend fun setMinimizeWindowOnClose(enabled: Boolean) {
@@ -2879,6 +2963,10 @@ class DefaultSettingsRepository(
 
     override suspend fun setPlayerArtworkStyle(style: PlayerArtworkStyle) {
         playerArtworkStylePreferencesStore.setPlayerArtworkStyle(style)
+    }
+
+    override suspend fun setPlayerToolbar(preferences: PlayerToolbarPreferences) {
+        playerToolbarPreferencesStore.setPlayerToolbar(preferences)
     }
 
     override suspend fun setSelectedTheme(themeId: AppThemeId) {
@@ -4512,7 +4600,7 @@ private fun albumIdFor(artistName: String?, albumTitle: String): String {
     return "album:${artistName.orEmpty().trim().lowercase()}:${albumTitle.trim().lowercase()}"
 }
 
-private fun ImportedTrackCandidate.toTrackEntity(
+internal fun ImportedTrackCandidate.toTrackEntity(
     sourceId: String,
     scannedAt: Long,
     existingAddedAtByTrackId: Map<String, Long>,
@@ -4543,6 +4631,10 @@ private fun ImportedTrackCandidate.toTrackEntity(
         samplingRate = samplingRate,
         bitRate = bitRate,
         channelCount = channelCount,
+        replayGainTrackGain = replayGain?.trackGain,
+        replayGainTrackPeak = replayGain?.trackPeak,
+        replayGainAlbumGain = replayGain?.albumGain,
+        replayGainAlbumPeak = replayGain?.albumPeak,
     )
 }
 
@@ -4569,6 +4661,10 @@ private fun TrackEntity.toImportTrackStageEntity(scanId: String): ImportTrackSta
         samplingRate = samplingRate,
         bitRate = bitRate,
         channelCount = channelCount,
+        replayGainTrackGain = replayGainTrackGain,
+        replayGainTrackPeak = replayGainTrackPeak,
+        replayGainAlbumGain = replayGainAlbumGain,
+        replayGainAlbumPeak = replayGainAlbumPeak,
     )
 }
 
@@ -4752,6 +4848,9 @@ fun TrackEntity.toDomain(artworkOverrideLocator: String? = null): Track {
         samplingRate = samplingRate,
         bitRate = bitRate,
         channelCount = channelCount,
+        replayGain = if (replayGainTrackGain != null || replayGainAlbumGain != null) {
+            ReplayGainInfo(replayGainTrackGain, replayGainTrackPeak, replayGainAlbumGain, replayGainAlbumPeak)
+        } else null,
         albumId = albumId,
         artistId = artistId,
     )
@@ -4804,7 +4903,7 @@ private fun ImportSourceEntity.toDomain(): ImportSource {
     )
 }
 
-private fun ImportSource.toEntity(): ImportSourceEntity {
+internal fun ImportSource.toEntity(): ImportSourceEntity {
     return ImportSourceEntity(
         id = id,
         type = type.name,
@@ -5001,4 +5100,4 @@ const val LRCLIB_JSON_MAP_EXTRACTOR = "json-map:lyrics=syncedLyrics|plainLyrics,
 private val LRCLIB_REMOVED_QUERY_KEYS = setOf("album_name", "duration")
 
 /** Keeps `IN (...)` queries under SQLite's bound-parameter limit. */
-private const val SQLITE_IN_CLAUSE_CHUNK_SIZE = 500
+internal const val SQLITE_IN_CLAUSE_CHUNK_SIZE = 500

@@ -1,9 +1,11 @@
 package top.iwesley.lyn.music.data.repository
 
+import top.iwesley.lyn.music.core.model.ReplayGainInfo
 import top.iwesley.lyn.music.core.model.UiText
 import top.iwesley.lyn.music.core.model.playbackLoadFailureText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -20,7 +22,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -51,6 +55,7 @@ import top.iwesley.lyn.music.core.model.LyricsShareFontPreferencesStore
 import top.iwesley.lyn.music.core.model.MenuBarLyricsControlsPlatformService
 import top.iwesley.lyn.music.core.model.NoopDiagnosticLogger
 import top.iwesley.lyn.music.core.model.NoopPlaybackStatsReporter
+import top.iwesley.lyn.music.core.model.PLAYBACK_SPEED_PRESETS
 import top.iwesley.lyn.music.core.model.PlaybackGateway
 import top.iwesley.lyn.music.core.model.PlaybackGatewayState
 import top.iwesley.lyn.music.core.model.PlaybackLoadToken
@@ -82,6 +87,12 @@ interface PlaybackRepository {
 
     suspend fun hydratePersistedQueueIfNeeded(): PlaybackHydrationResult
     suspend fun playTracks(tracks: List<Track>, startIndex: Int)
+    suspend fun playNext(
+        track: Track,
+        afterIndex: Int,
+        afterTrackId: String,
+        requireLocalCurrent: Boolean = true,
+    ): Boolean = false
     suspend fun playTransientTracks(tracks: List<Track>, startIndex: Int)
     suspend fun prepareExternalPlaybackQueue(tracks: List<Track>, startIndex: Int): PlaybackSnapshot?
     suspend fun playQueueIndex(index: Int)
@@ -91,6 +102,7 @@ interface PlaybackRepository {
     suspend fun skipPrevious()
     suspend fun seekTo(positionMs: Long)
     suspend fun setVolume(volume: Float)
+    suspend fun setPlaybackSpeed(speed: Float) = Unit
     suspend fun cycleMode()
     suspend fun overrideCurrentTrackArtwork(artworkLocator: String?, expectedTrackId: String? = null)
     suspend fun close()
@@ -129,6 +141,7 @@ class DefaultPlaybackRepository(
         ),
     )
     private val playbackCommandMutex = Mutex()
+    private val snapshotWriteMutex = Mutex()
     private val persistedQueueHydrationMutex = Mutex()
     private val closeMutex = Mutex()
     private val lifecycleJobs = mutableListOf<Job>()
@@ -147,7 +160,13 @@ class DefaultPlaybackRepository(
     private var latestLoadRequestId = 0L
     private var persistedQueueHydrationResult: PlaybackHydrationResult? = null
     @Volatile
-    private var currentQueueIsTransient = false
+    private var queuePersistence: QueuePersistence? = null
+    @Volatile
+    private var loadedRequestId = -1L
+    @Volatile
+    private var pendingSeekFromMs: Long? = null
+    @Volatile
+    private var lastProgressCheckMs = 0L
     @Volatile
     private var hasClosed = false
     private var observedCompletionCount = 0L
@@ -233,7 +252,9 @@ class DefaultPlaybackRepository(
         }
         launchLifecycleJob {
             gateway.state.collect { gatewayState ->
+                val requestId = latestLoadRequestId
                 val beforeSnapshot = mutableSnapshot.value
+                val positionMs = acceptGatewayPosition(gatewayState)
                 val gatewayStateLogKey = listOf(
                     beforeSnapshot.currentTrack?.id.orEmpty(),
                     gatewayState.isPlaying,
@@ -257,7 +278,7 @@ class DefaultPlaybackRepository(
                 mutableSnapshot.update {
                     it.copy(
                         isPlaying = gatewayState.isPlaying,
-                        positionMs = gatewayState.positionMs,
+                        positionMs = positionMs ?: it.positionMs,
                         durationMs = resolvePlaybackDurationMs(
                             gatewayDurationMs = gatewayState.durationMs,
                             currentTrack = it.currentTrack,
@@ -265,6 +286,7 @@ class DefaultPlaybackRepository(
                         ),
                         canSeek = gatewayState.canSeek,
                         volume = gatewayState.volume,
+                        playbackSpeed = gatewayState.playbackSpeed,
                         metadataTitle = gatewayState.metadataTitle,
                         metadataArtistName = gatewayState.metadataArtistName,
                         metadataAlbumTitle = gatewayState.metadataAlbumTitle,
@@ -284,6 +306,9 @@ class DefaultPlaybackRepository(
                     )
                 }
                 updatePlaybackStats(mutableSnapshot.value)
+                if (!completionChanged) {
+                    checkProgressSave(requestId, beforeSnapshot.isPlaying, gatewayState.isPlaying)
+                }
                 val completionLoadRequest = if (completionChanged) {
                     playbackCommandMutex.withLock {
                         advanceLocked(autoTriggered = true)
@@ -291,10 +316,7 @@ class DefaultPlaybackRepository(
                 } else {
                     null
                 }
-                completionLoadRequest?.let {
-                    loadGatewaySafely(it)
-                    persistSnapshotCursorIfPersistent()
-                }
+                completionLoadRequest?.let { loadQueueEntry(it) }
             }
         }
         launchLifecycleJob {
@@ -337,9 +359,9 @@ class DefaultPlaybackRepository(
         }
 
     override suspend fun playTracks(tracks: List<Track>, startIndex: Int) {
-        var loadRequest: PlaybackLoadRequest? = null
-        playbackCommandMutex.withLock {
-            if (tracks.isEmpty()) return@withLock
+        if (tracks.isEmpty()) return
+        val queue = QueuePersistence()
+        val loadRequest = playbackCommandMutex.withLock {
             logger.warn(PLAYBACK_LOG_TAG) {
                 "repository-play-tracks size=${tracks.size} startIndex=$startIndex " +
                     "target=${tracks.getOrNull(startIndex)?.id.orEmpty()} current=${mutableSnapshot.value.currentTrack?.id.orEmpty()} " +
@@ -347,7 +369,7 @@ class DefaultPlaybackRepository(
             }
             updatePlaybackStats(mutableSnapshot.value)
             val currentSnapshot = mutableSnapshot.value
-            currentQueueIsTransient = false
+            queuePersistence = queue
             ignoreCurrentGatewayErrorForNextTrack()
             val nextSnapshot = buildQueueSnapshot(
                 tracks = tracks,
@@ -355,18 +377,69 @@ class DefaultPlaybackRepository(
                 currentSnapshot = currentSnapshot,
                 isPlaying = true,
             )
-            val target = nextSnapshot.currentTrack ?: return@withLock
+            val target = nextSnapshot.currentTrack ?: return
             mutableSnapshot.value = nextSnapshot
-            loadRequest = createLoadRequest(
+            createLoadRequest(
                 track = target,
                 playWhenReady = true,
                 startPositionMs = 0L,
             )
         }
-        loadRequest?.let {
-            loadGatewaySafely(it)
-            persistSnapshotContent()
+        // The queue belongs to the repository even if the caller cancels the first load.
+        val save = scope.launch { saveQueueSafely(queue) }
+        loadGatewaySafely(loadRequest)
+        save.join()
+    }
+
+    override suspend fun playNext(
+        track: Track,
+        afterIndex: Int,
+        afterTrackId: String,
+        requireLocalCurrent: Boolean,
+    ): Boolean {
+        val persistence = playbackCommandMutex.withLock {
+            val snapshot = mutableSnapshot.value
+            val queue = snapshot.queue
+            if (hasClosed || snapshot.isHydratingPlayback || snapshot.currentTrack == null) return false
+            if (requireLocalCurrent && snapshot.currentIndex != afterIndex) return false
+            if (queue.getOrNull(afterIndex)?.id != afterTrackId || track.id == afterTrackId) return false
+
+            // Search forward from the playing occurrence, wrapping only once.
+            val next = (afterIndex + 1) % queue.size
+            if (queue[next].id == track.id) return true
+            val from = (afterIndex + 1..queue.lastIndex).firstOrNull { queue[it].id == track.id }
+                ?: (0 until afterIndex).firstOrNull { queue[it].id == track.id }
+            val insertAt = if (from != null && from < afterIndex) afterIndex else afterIndex + 1
+
+            // A partial restore's original indices no longer describe the edited queue.
+            if (queuePersistence != null) queuePersistence = QueuePersistence()
+            mutableSnapshot.update { current ->
+                val edited = current.queue.toMutableList()
+                val item = if (from == null) track else edited.removeAt(from)
+                edited.add(insertAt, item)
+                val ordered = current.orderedQueue.ifEmpty { current.queue }
+                val editedOrder = when {
+                    current.mode == PlaybackMode.ORDER -> edited
+                    from != null -> ordered
+                    else -> ordered.toMutableList().apply {
+                        val anchor = indexOfQueueOccurrence(current.queue, afterIndex)
+                        add(if (anchor < 0) size else anchor + 1, track)
+                    }
+                }
+                // During casting the paused local item may itself be the one being moved.
+                val local = current.currentIndex
+                val afterRemoval = if (from != null && from < local) local - 1 else local
+                val newIndex = when {
+                    local == from -> insertAt
+                    afterRemoval >= insertAt -> afterRemoval + 1
+                    else -> afterRemoval
+                }
+                current.copy(queue = edited, orderedQueue = editedOrder, currentIndex = newIndex)
+            }
+            queuePersistence
         }
+        if (persistence != null) scope.launch { saveQueueSafely(persistence) }.join()
+        return true
     }
 
     override suspend fun playTransientTracks(tracks: List<Track>, startIndex: Int) {
@@ -380,7 +453,7 @@ class DefaultPlaybackRepository(
             }
             updatePlaybackStats(mutableSnapshot.value)
             val currentSnapshot = mutableSnapshot.value
-            currentQueueIsTransient = true
+            queuePersistence = null
             ignoreCurrentGatewayErrorForNextTrack()
             val nextSnapshot = buildQueueSnapshot(
                 tracks = tracks,
@@ -402,13 +475,14 @@ class DefaultPlaybackRepository(
     }
 
     override suspend fun prepareExternalPlaybackQueue(tracks: List<Track>, startIndex: Int): PlaybackSnapshot? {
-        var preparedSnapshot: PlaybackSnapshot? = null
-        playbackCommandMutex.withLock {
-            if (tracks.isEmpty()) return@withLock
+        if (tracks.isEmpty()) return null
+        val queue = QueuePersistence()
+        val preparedSnapshot = playbackCommandMutex.withLock {
             updatePlaybackStats(mutableSnapshot.value)
             val currentSnapshot = mutableSnapshot.value
-            currentQueueIsTransient = false
+            queuePersistence = queue
             latestLoadRequestId += 1L
+            pendingSeekFromMs = null
             ignoreCurrentGatewayErrorForNextTrack()
             val nextSnapshot = buildQueueSnapshot(
                 tracks = tracks,
@@ -416,12 +490,10 @@ class DefaultPlaybackRepository(
                 currentSnapshot = currentSnapshot,
                 isPlaying = false,
             )
-            preparedSnapshot = nextSnapshot
             mutableSnapshot.value = nextSnapshot
+            nextSnapshot
         }
-        if (preparedSnapshot != null) {
-            persistSnapshotContent()
-        }
+        persistSnapshotContent(queue)
         return preparedSnapshot
     }
 
@@ -434,10 +506,7 @@ class DefaultPlaybackRepository(
             }
             loadIndexLocked(index, playWhenReady = true)
         }
-        loadRequest?.let {
-            loadGatewaySafely(it)
-            persistSnapshotCursorIfPersistent()
-        }
+        loadRequest?.let { loadQueueEntry(it) }
     }
 
     override suspend fun togglePlayPause() {
@@ -448,7 +517,7 @@ class DefaultPlaybackRepository(
                     "snapshotPlaying=${mutableSnapshot.value.isPlaying}"
             }
             if (mutableSnapshot.value.isPlaying) {
-                gateway.pause()
+                pauseLocked()
             } else {
                 gateway.play()
             }
@@ -463,10 +532,7 @@ class DefaultPlaybackRepository(
         val loadRequest = playbackCommandMutex.withLock {
             advanceLocked(autoTriggered = false)
         }
-        loadRequest?.let {
-            loadGatewaySafely(it)
-            persistSnapshotCursorIfPersistent()
-        }
+        loadRequest?.let { loadQueueEntry(it) }
     }
 
     override suspend fun skipPrevious() {
@@ -475,9 +541,7 @@ class DefaultPlaybackRepository(
             val snapshot = mutableSnapshot.value
             if (snapshot.queue.isEmpty()) return@withLock
             if (snapshot.mode != PlaybackMode.REPEAT_ONE && snapshot.canSeek && snapshot.positionMs > 5_000) {
-                gateway.seekTo(0L)
-                mutableSnapshot.update { it.copy(positionMs = 0L) }
-                persistSnapshotCursorIfPersistent()
+                seekLocked(0L)
                 return@withLock
             }
             val previousIndex = when {
@@ -488,20 +552,24 @@ class DefaultPlaybackRepository(
             }
             loadRequest = loadIndexLocked(previousIndex, playWhenReady = true)
         }
-        loadRequest?.let {
-            loadGatewaySafely(it)
-            persistSnapshotCursorIfPersistent()
-        }
+        loadRequest?.let { loadQueueEntry(it) }
     }
 
     override suspend fun seekTo(positionMs: Long) {
         playbackCommandMutex.withLock {
             if (!mutableSnapshot.value.canSeek) return@withLock
-            gateway.seekTo(positionMs)
-            val acceptedPositionMs = seekPositionAfterCommand(positionMs).coerceAtLeast(0L)
-            mutableSnapshot.update { it.copy(positionMs = acceptedPositionMs) }
-            persistSnapshotCursorIfPersistent()
+            seekLocked(positionMs)
         }
+    }
+
+    private suspend fun seekLocked(positionMs: Long) {
+        val previousMs = gateway.state.value.positionMs
+        gateway.seekTo(positionMs)
+        val acceptedMs = seekPositionAfterCommand(positionMs).coerceAtLeast(0L)
+        // Native seek callbacks can lag behind pause or close. Keep the accepted position until then.
+        pendingSeekFromMs = previousMs.takeIf { it != acceptedMs && gateway.state.value.positionMs == it }
+        mutableSnapshot.update { it.copy(positionMs = acceptedMs) }
+        persistSnapshotCursor()
     }
 
     override suspend fun setVolume(volume: Float) {
@@ -513,16 +581,28 @@ class DefaultPlaybackRepository(
         }
     }
 
+    override suspend fun setPlaybackSpeed(speed: Float) {
+        if (speed !in PLAYBACK_SPEED_PRESETS) return
+        playbackCommandMutex.withLock {
+            gateway.setPlaybackSpeed(speed)
+        }
+    }
+
     override suspend fun cycleMode() {
         playbackCommandMutex.withLock {
             val snapshot = mutableSnapshot.value
             val nextSnapshot = when (snapshot.mode) {
                 PlaybackMode.ORDER -> snapshot.toShuffleSnapshot()
-                PlaybackMode.SHUFFLE -> snapshot.copy(mode = PlaybackMode.REPEAT_ONE)
+                PlaybackMode.SHUFFLE -> {
+                    mutableSnapshot.update { it.copy(mode = PlaybackMode.REPEAT_ONE) }
+                    persistSnapshotCursor()
+                    return@withLock
+                }
                 PlaybackMode.REPEAT_ONE -> snapshot.toOrderSnapshot()
             }
+            if (queuePersistence != null) queuePersistence = QueuePersistence()
             mutableSnapshot.value = nextSnapshot
-            persistSnapshotContentIfPersistent()
+            persistSnapshotContent()
         }
     }
 
@@ -552,6 +632,10 @@ class DefaultPlaybackRepository(
                         logger.error(PLAYBACK_LOG_TAG, error) { "repository-close-failed step=$name" }
                     }.exceptionOrNull()?.let { loggingError -> error.addSuppressedSafely(loggingError) }
                 }
+            }
+            closeStep("playback-progress") { flushProgress() }
+            closeStep("playback-queue-close") {
+                snapshotWriteMutex.withLock { queuePersistence = null }
             }
             closeStep("playback-stats-enqueue") { updatePlaybackStats(mutableSnapshot.value) }
             closeStep("playback-stats-flush") {
@@ -594,8 +678,13 @@ class DefaultPlaybackRepository(
                 "repository-pause-current track=${mutableSnapshot.value.currentTrack?.id.orEmpty()} " +
                     "snapshotPlaying=${mutableSnapshot.value.isPlaying} position=${mutableSnapshot.value.positionMs}"
             }
-            gateway.pause()
+            pauseLocked()
         }
+    }
+
+    private suspend fun pauseLocked() {
+        gateway.pause()
+        flushProgress()
     }
 
     private suspend fun advanceLocked(autoTriggered: Boolean): PlaybackLoadRequest? {
@@ -673,15 +762,12 @@ class DefaultPlaybackRepository(
             mutableSnapshot.update { it.copy(isHydratingPlayback = false) }
             return PlaybackHydrationResult.Empty
         }
-        val queueIds = persisted.queueTrackIds.split(',').filter { it.isNotBlank() }
+        val queueIds = decodeQueueIds(persisted.queueTrackIds)
         if (queueIds.isEmpty()) {
             mutableSnapshot.update { it.copy(isHydratingPlayback = false) }
             return PlaybackHydrationResult.Empty
         }
-        val orderedQueueIds = persisted.orderedQueueTrackIds
-            .split(',')
-            .filter { it.isNotBlank() }
-            .ifEmpty { queueIds }
+        val orderedQueueIds = decodeQueueIds(persisted.orderedQueueTrackIds).ifEmpty { queueIds }
         val allIds = (queueIds + orderedQueueIds).distinct()
         val artworkOverrides = effectiveArtworkOverridesByTrackId(
             database.lyricsCacheDao().getArtworkLocatorsByTrackIds(allIds),
@@ -706,6 +792,11 @@ class DefaultPlaybackRepository(
         val index = restoredTracks.restoredIndexForOriginalIndex(
             persisted.currentIndex.coerceIn(0, queueIds.lastIndex),
         )
+        val positionMs = if (restoredTracks[index].originalIndex == persisted.currentIndex) {
+            persisted.positionMs.coerceAtLeast(0L)
+        } else {
+            0L
+        }
         val mode = persisted.mode.toPlaybackMode()
         val playWhenReady = playbackPreferencesStore.autoPlayOnStartup.value
         var loadRequest: PlaybackLoadRequest? = null
@@ -715,6 +806,12 @@ class DefaultPlaybackRepository(
                 mutableSnapshot.update { it.copy(isHydratingPlayback = false) }
             } else {
                 shouldApplyRestore = true
+                queuePersistence = QueuePersistence(
+                    originalIndices = if (tracks.size == queueIds.size) null else {
+                        IntArray(tracks.size) { restoredTracks[it].originalIndex }
+                    },
+                    savedCursor = QueueCursor(persisted.currentIndex, persisted.positionMs, mode),
+                )
                 mutableSnapshot.value = PlaybackSnapshot(
                     queue = tracks,
                     orderedQueue = orderedTracks,
@@ -722,10 +819,11 @@ class DefaultPlaybackRepository(
                     mode = mode,
                     isHydratingPlayback = false,
                     isPlaying = playWhenReady,
-                    positionMs = persisted.positionMs,
+                    positionMs = positionMs,
                     durationMs = tracks[index].durationMs,
                     canSeek = false,
                     volume = mutableSnapshot.value.volume,
+                    playbackSpeed = mutableSnapshot.value.playbackSpeed,
                     metadataTitle = null,
                     metadataArtistName = null,
                     metadataAlbumTitle = null,
@@ -734,7 +832,7 @@ class DefaultPlaybackRepository(
                 loadRequest = createLoadRequest(
                     track = tracks[index],
                     playWhenReady = playWhenReady,
-                    startPositionMs = persisted.positionMs,
+                    startPositionMs = positionMs,
                 )
             }
         }
@@ -756,6 +854,11 @@ class DefaultPlaybackRepository(
             else -> this
         }
 
+    private suspend fun loadQueueEntry(request: PlaybackLoadRequest) {
+        loadGatewaySafely(request)
+        persistSnapshotCursor(request.loadToken.requestId)
+    }
+
     private suspend fun loadGatewaySafely(
         request: PlaybackLoadRequest,
     ) {
@@ -771,7 +874,10 @@ class DefaultPlaybackRepository(
                 loadToken = request.loadToken,
             )
         }.onSuccess {
-            if (!request.loadToken.isCurrent()) {
+            if (request.loadToken.isCurrent()) {
+                lastProgressCheckMs = currentTimeMillis()
+                loadedRequestId = request.loadToken.requestId
+            } else {
                 logger.debug(PLAYBACK_LOG_TAG) {
                     "load-finished-stale request=${request.loadToken.requestId} track=${request.track.id}"
                 }
@@ -932,6 +1038,7 @@ class DefaultPlaybackRepository(
     ): PlaybackLoadRequest {
         val requestId = latestLoadRequestId + 1L
         latestLoadRequestId = requestId
+        pendingSeekFromMs = null
         logger.debug(PLAYBACK_LOG_TAG) {
             "load-enqueued request=$requestId track=${track.id} locator=${track.mediaLocator} " +
                 "playWhenReady=$playWhenReady startPositionMs=$startPositionMs"
@@ -944,14 +1051,97 @@ class DefaultPlaybackRepository(
         )
     }
 
-    private suspend fun persistSnapshotContent() {
+    private fun acceptGatewayPosition(state: PlaybackGatewayState): Long? {
+        if (state.positionMs == pendingSeekFromMs) return null
+        pendingSeekFromMs = null
+        return state.positionMs
+    }
+
+    private val activeProgressRequest: Long?
+        get() = latestLoadRequestId.takeIf { queuePersistence != null && it == loadedRequestId }
+
+    // Pause and close can run before the collector sees the last position.
+    private suspend fun flushProgress() {
+        val requestId = activeProgressRequest ?: return
+        val state = gateway.state.value
+        if (state.positionMs <= 0L || state.errorMessage != null || state.errorText != null) return
+        val positionMs = acceptGatewayPosition(state) ?: return
+        mutableSnapshot.update { it.copy(positionMs = positionMs) }
+        saveProgress(requestId)
+    }
+
+    private fun checkProgressSave(requestId: Long, wasPlaying: Boolean, playing: Boolean) {
+        if (hasClosed || requestId != activeProgressRequest) return
+        val nowMs = currentTimeMillis()
+        if (playing && (!wasPlaying || nowMs < lastProgressCheckMs)) {
+            lastProgressCheckMs = nowMs
+            return
+        }
+        val paused = wasPlaying && !playing
+        if (paused || (playing && nowMs - lastProgressCheckMs >= PROGRESS_SAVE_INTERVAL_MS)) {
+            lastProgressCheckMs = nowMs
+            scope.launch { saveProgress(requestId) }
+        }
+    }
+
+    private suspend fun saveProgress(requestId: Long) {
         val snapshot = mutableSnapshot.value
+        if (snapshot.positionMs <= 0L || snapshot.errorMessage != null || snapshot.errorText != null) return
+        try {
+            persistSnapshotCursor(requestId)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            logger.error(PLAYBACK_LOG_TAG, error) { "playback-progress-save-failed" }
+        }
+    }
+
+    private suspend fun withQueueWrite(
+        queue: QueuePersistence? = queuePersistence,
+        write: suspend QueuePersistence.(PlaybackSnapshot) -> Unit,
+    ) {
+        if (queue == null) return
+        withContext(Dispatchers.Default) {
+            snapshotWriteMutex.withLock {
+                val snapshot = mutableSnapshot.value
+                if (queue === queuePersistence && snapshot.currentTrack != null) queue.write(snapshot)
+            }
+        }
+    }
+
+    private suspend fun persistSnapshotCursor(requestId: Long = latestLoadRequestId) = withQueueWrite { snapshot ->
+        // A cursor can only update the queue whose contents were already stored.
+        if (requestId != latestLoadRequestId || savedCursor == null) return@withQueueWrite
+        val cursor = cursorFor(snapshot)
+        if (cursor == savedCursor) return@withQueueWrite
+        database.playbackQueueSnapshotDao().updateCursor(
+            currentIndex = cursor.index,
+            positionMs = cursor.positionMs,
+            mode = cursor.mode.name,
+            updatedAt = now(),
+        )
+        savedCursor = cursor
+    }
+
+    private suspend fun saveQueueSafely(queue: QueuePersistence) {
+        try {
+            persistSnapshotContent(queue)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            logger.error(PLAYBACK_LOG_TAG, error) { "playback-queue-save-failed" }
+        }
+    }
+
+    private suspend fun persistSnapshotContent(
+        queue: QueuePersistence? = queuePersistence,
+    ) = withQueueWrite(queue) { snapshot ->
         val orderedQueue = snapshot.orderedQueue.ifEmpty { snapshot.queue }
         val fallbackTracks = tracksNeedingPlaybackQueueJsonFallback(snapshot.queue, orderedQueue)
         database.playbackQueueSnapshotDao().upsert(
             PlaybackQueueSnapshotEntity(
-                queueTrackIds = snapshot.queue.joinToString(",") { it.id },
-                orderedQueueTrackIds = orderedQueue.joinToString(",") { it.id },
+                queueTrackIds = playbackQueueSnapshotJson.encodeToString(snapshot.queue.map { it.id }),
+                orderedQueueTrackIds = playbackQueueSnapshotJson.encodeToString(orderedQueue.map { it.id }),
                 queueTracksJson = encodePlaybackQueueTrackSnapshots(fallbackTracks),
                 orderedQueueTracksJson = "",
                 currentIndex = snapshot.currentIndex,
@@ -960,6 +1150,7 @@ class DefaultPlaybackRepository(
                 updatedAt = now(),
             ),
         )
+        savedCursor = cursorFor(snapshot)
     }
 
     private suspend fun tracksNeedingPlaybackQueueJsonFallback(
@@ -981,28 +1172,6 @@ class DefaultPlaybackRepository(
             queue = fallbackQueue,
             orderedQueue = fallbackOrderedQueue,
             persistedTrackIds = persistedTrackIds,
-        )
-    }
-
-    private suspend fun persistSnapshotContentIfPersistent() {
-        if (!currentQueueIsTransient) {
-            persistSnapshotContent()
-        }
-    }
-
-    private suspend fun persistSnapshotCursorIfPersistent() {
-        if (!currentQueueIsTransient) {
-            persistSnapshotCursor()
-        }
-    }
-
-    private suspend fun persistSnapshotCursor() {
-        val snapshot = mutableSnapshot.value
-        database.playbackQueueSnapshotDao().updateCursor(
-            currentIndex = snapshot.currentIndex,
-            positionMs = snapshot.positionMs,
-            mode = snapshot.mode.name,
-            updatedAt = now(),
         )
     }
 
@@ -1113,6 +1282,7 @@ class DefaultPlaybackRepository(
             durationMs = target.durationMs,
             canSeek = false,
             volume = currentSnapshot.volume,
+            playbackSpeed = currentSnapshot.playbackSpeed,
             metadataTitle = null,
             metadataArtistName = null,
             metadataAlbumTitle = null,
@@ -1208,7 +1378,16 @@ private fun resolvePlaybackDurationMs(
     }
 }
 
+// A track ID may appear more than once. Preserve the occurrence, not just the ID.
+internal fun List<Track>.indexOfQueueOccurrence(previous: List<Track>, index: Int): Int {
+    val id = previous.getOrNull(index)?.id ?: return -1
+    if (this === previous) return index
+    var earlier = (0 until index).count { previous[it].id == id }
+    return indexOfFirst { it.id == id && earlier-- == 0 }
+}
+
 private const val PLAYBACK_LOG_TAG = "Playback"
+private const val PROGRESS_SAVE_INTERVAL_MS = 10_000L
 private const val PLAYBACK_STATS_FALLBACK_THRESHOLD_MS = 4 * 60 * 1000L
 private const val PLAYBACK_STATS_CLOSE_TIMEOUT_MS = 2_000L
 private const val PLAYBACK_QUEUE_TRACK_LOOKUP_CHUNK_SIZE = 500
@@ -1226,12 +1405,27 @@ private data class PlaybackQueueTrackSnapshot(
     val albumId: String?,
     val artistId: String?,
     val remoteFavoriteHint: Boolean?,
+    val replayGain: ReplayGainInfo?,
 )
 
 private data class RestoredPlaybackQueueTrack(
     val originalIndex: Int,
     val track: Track,
 )
+
+private data class QueueCursor(val index: Int, val positionMs: Long, val mode: PlaybackMode)
+
+private class QueuePersistence(
+    // A partial restore skips unavailable songs without removing them from the stored queue.
+    private val originalIndices: IntArray? = null,
+    var savedCursor: QueueCursor? = null,
+) {
+    fun cursorFor(snapshot: PlaybackSnapshot) = QueueCursor(
+        index = originalIndices?.get(snapshot.currentIndex) ?: snapshot.currentIndex,
+        positionMs = snapshot.positionMs,
+        mode = snapshot.mode,
+    )
+}
 
 private fun List<RestoredPlaybackQueueTrack>.restoredIndexForOriginalIndex(originalIndex: Int): Int {
     val exactIndex = indexOfFirst { it.originalIndex == originalIndex }
@@ -1242,6 +1436,15 @@ private fun List<RestoredPlaybackQueueTrack>.restoredIndexForOriginalIndex(origi
 }
 
 private val playbackQueueSnapshotJson = Json
+
+private fun decodeQueueIds(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    if (raw.startsWith('[')) {
+        runCatching { playbackQueueSnapshotJson.decodeFromString<List<String>>(raw) }
+            .getOrNull()?.let { return it }
+    }
+    return raw.split(',').filter { it.isNotBlank() }
+}
 
 private fun encodePlaybackQueueTrackSnapshots(tracks: List<Track>): String {
     if (tracks.isEmpty()) return ""
@@ -1298,6 +1501,17 @@ private fun Track.appendPlaybackQueueTrackSnapshotJsonTo(builder: StringBuilder)
     appendOptionalStringField("artworkLocator", artworkLocator)
     appendOptionalStringField("albumId", albumId)
     appendOptionalStringField("artistId", artistId)
+    replayGain?.let { gain ->
+        fun appendGain(name: String, value: Double?) {
+            if (value == null || !value.isFinite()) return
+            appendName(name)
+            builder.append(value)
+        }
+        appendGain("rgTrackGain", gain.trackGain)
+        appendGain("rgTrackPeak", gain.trackPeak)
+        appendGain("rgAlbumGain", gain.albumGain)
+        appendGain("rgAlbumPeak", gain.albumPeak)
+    }
     remoteFavoriteHint?.let {
         appendName("remoteFavoriteHint")
         builder.append(it)
@@ -1348,6 +1562,7 @@ private fun PlaybackQueueTrackSnapshot.toTrack(): Track? {
         albumId = albumId?.trim()?.takeIf { it.isNotBlank() },
         artistId = artistId?.trim()?.takeIf { it.isNotBlank() },
         remoteFavoriteHint = remoteFavoriteHint,
+        replayGain = replayGain,
     )
 }
 
@@ -1365,6 +1580,10 @@ private fun JsonObject.toPlaybackQueueTrackSnapshot(): PlaybackQueueTrackSnapsho
         albumId = stringOrNull("albumId"),
         artistId = stringOrNull("artistId"),
         remoteFavoriteHint = booleanOrNull("remoteFavoriteHint"),
+        replayGain = ReplayGainInfo.parse(
+            stringOrNull("rgTrackGain"), stringOrNull("rgTrackPeak"),
+            stringOrNull("rgAlbumGain"), stringOrNull("rgAlbumPeak"),
+        ),
     )
 }
 

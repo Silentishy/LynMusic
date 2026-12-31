@@ -1,5 +1,7 @@
 package top.iwesley.lyn.music
 
+import top.iwesley.lyn.music.data.repository.MediaStoreIndex
+
 import top.iwesley.lyn.music.core.model.ArtworkWritePolicy
 import top.iwesley.lyn.music.core.model.ArtworkCacheResult
 
@@ -10,7 +12,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import top.iwesley.lyn.music.core.model.ArtworkCacheStore
 import top.iwesley.lyn.music.core.model.AutoOpenPlayerOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.KeepScreenOnInPlayerPreferencesStore
 import top.iwesley.lyn.music.core.model.AutoPlayOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.VolumeNormalizationPreferencesStore
 import top.iwesley.lyn.music.core.model.AppStorageGateway
 import top.iwesley.lyn.music.core.model.AppDataLocationPlatformService
 import top.iwesley.lyn.music.core.model.CompositePlaybackStatsReporter
@@ -21,6 +25,7 @@ import top.iwesley.lyn.music.core.model.AudioTagEditorPlatformService
 import top.iwesley.lyn.music.core.model.CompactPlayerLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.DesktopLyricsPlatformService
 import top.iwesley.lyn.music.core.model.DesktopLyricsPreferencesStore
+import top.iwesley.lyn.music.core.model.NotificationLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.DesktopVlcPreferencesStore
 import top.iwesley.lyn.music.core.model.DeviceInfoGateway
 import top.iwesley.lyn.music.core.model.DiagnosticLogger
@@ -38,6 +43,7 @@ import top.iwesley.lyn.music.core.model.OfflineDownloadGateway
 import top.iwesley.lyn.music.core.model.PlatformDescriptor
 import top.iwesley.lyn.music.core.model.PlaybackDecoderPreferencesStore
 import top.iwesley.lyn.music.core.model.PlayerArtworkStylePreferencesStore
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferencesStore
 import top.iwesley.lyn.music.core.model.PlaybackStatsReporter
 import top.iwesley.lyn.music.core.model.RemotePlaybackUrlCandidate
 import top.iwesley.lyn.music.core.model.SambaCachePreferencesStore
@@ -50,10 +56,13 @@ import top.iwesley.lyn.music.core.model.UnsupportedAudioTagEditorPlatformService
 import top.iwesley.lyn.music.core.model.UnsupportedAudioTagGateway
 import top.iwesley.lyn.music.core.model.UnsupportedAppDisplayPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedAutoOpenPlayerOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedKeepScreenOnInPlayerPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedAutoPlayOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedVolumeNormalizationPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedCompactPlayerLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedDesktopLyricsPlatformService
 import top.iwesley.lyn.music.core.model.UnsupportedDesktopLyricsPreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedNotificationLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedDesktopVlcPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedDeviceInfoGateway
 import top.iwesley.lyn.music.core.model.UnsupportedLyricsShareFontLibraryPlatformService
@@ -63,6 +72,7 @@ import top.iwesley.lyn.music.core.model.UnsupportedNavidromeAudioQualityPreferen
 import top.iwesley.lyn.music.core.model.UnsupportedOfflineDownloadGateway
 import top.iwesley.lyn.music.core.model.UnsupportedPlaybackDecoderPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedPlayerArtworkStylePreferencesStore
+import top.iwesley.lyn.music.core.model.UnsupportedPlayerToolbarPreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedSameNameLyricsFileGateway
 import top.iwesley.lyn.music.core.model.UnsupportedWindowClosePreferencesStore
 import top.iwesley.lyn.music.core.model.UnsupportedVlcPathPickerPlatformService
@@ -89,6 +99,7 @@ import top.iwesley.lyn.music.data.repository.LyricsRepository
 import top.iwesley.lyn.music.data.repository.NavidromePlaybackStatsReporter
 import top.iwesley.lyn.music.data.repository.NavidromeOnlineRepository
 import top.iwesley.lyn.music.data.repository.DefaultOfflineDownloadRepository
+import top.iwesley.lyn.music.data.repository.NavidromePlaybackStatsSynchronizer
 import top.iwesley.lyn.music.data.repository.RoomMyRepository
 import top.iwesley.lyn.music.data.repository.RoomMusicTagsRepository
 import top.iwesley.lyn.music.data.repository.RoomFavoritesRepository
@@ -127,17 +138,25 @@ data class SharedRuntimeServices(
     val secureCredentialStore: SecureCredentialStore,
     val sambaCachePreferencesStore: SambaCachePreferencesStore,
     val themePreferencesStore: ThemePreferencesStore,
+    val mediaStoreIndex: MediaStoreIndex? = null,
+    val navidromeStats: NavidromePlaybackStatsSynchronizer? = null,
     val appDisplayPreferencesStore: AppDisplayPreferencesStore = UnsupportedAppDisplayPreferencesStore,
     val compactPlayerLyricsPreferencesStore: CompactPlayerLyricsPreferencesStore =
         UnsupportedCompactPlayerLyricsPreferencesStore,
     val desktopLyricsPreferencesStore: DesktopLyricsPreferencesStore =
         UnsupportedDesktopLyricsPreferencesStore,
+    val notificationLyricsPreferencesStore: NotificationLyricsPreferencesStore =
+        UnsupportedNotificationLyricsPreferencesStore,
     val menuBarLyricsControlsPreferencesStore: MenuBarLyricsControlsPreferencesStore =
         UnsupportedMenuBarLyricsControlsPreferencesStore,
     val autoPlayOnStartupPreferencesStore: AutoPlayOnStartupPreferencesStore =
         UnsupportedAutoPlayOnStartupPreferencesStore,
+    val volumeNormalizationPreferencesStore: VolumeNormalizationPreferencesStore =
+        UnsupportedVolumeNormalizationPreferencesStore,
     val autoOpenPlayerOnStartupPreferencesStore: AutoOpenPlayerOnStartupPreferencesStore =
         UnsupportedAutoOpenPlayerOnStartupPreferencesStore,
+    val keepScreenOnInPlayerPreferencesStore: KeepScreenOnInPlayerPreferencesStore =
+        UnsupportedKeepScreenOnInPlayerPreferencesStore,
     val windowClosePreferencesStore: WindowClosePreferencesStore =
         UnsupportedWindowClosePreferencesStore,
     val navidromeAudioQualityPreferencesStore: NavidromeAudioQualityPreferencesStore =
@@ -146,6 +165,8 @@ data class SharedRuntimeServices(
         UnsupportedPlaybackDecoderPreferencesStore,
     val playerArtworkStylePreferencesStore: PlayerArtworkStylePreferencesStore =
         UnsupportedPlayerArtworkStylePreferencesStore,
+    val playerToolbarPreferencesStore: PlayerToolbarPreferencesStore =
+        UnsupportedPlayerToolbarPreferencesStore,
     val networkConnectionTypeProvider: NetworkConnectionTypeProvider = MobileNetworkConnectionTypeProvider,
     val remoteSourceAddressSelector: RemoteSourceAddressSelector =
         RemoteSourceAddressSelector(networkConnectionTypeProvider),
@@ -223,9 +244,16 @@ fun buildSharedGraph(
         database = database,
         gateway = runtimeServices.offlineDownloadGateway,
     )
+    val navidromeStats = runtimeServices.navidromeStats ?: NavidromePlaybackStatsSynchronizer(
+        database, runtimeServices.secureCredentialStore, runtimeServices.lyricsHttpClient,
+        runtimeServices.logger, runtimeServices.remoteSourceAddressSelector, scope,
+    )
+    navidromeStats.start()
     val importSourceRepository = RoomImportSourceRepository(
+        navidromeStats = navidromeStats,
         database = database,
         gateway = runtimeServices.importSourceGateway,
+        mediaStore = runtimeServices.mediaStoreIndex,
         secureCredentialStore = runtimeServices.secureCredentialStore,
         offlineDownloadGateway = runtimeServices.offlineDownloadGateway,
         addressSelector = runtimeServices.remoteSourceAddressSelector,
@@ -238,13 +266,17 @@ fun buildSharedGraph(
         appDisplayPreferencesStore = runtimeServices.appDisplayPreferencesStore,
         compactPlayerLyricsPreferencesStore = runtimeServices.compactPlayerLyricsPreferencesStore,
         desktopLyricsPreferencesStore = runtimeServices.desktopLyricsPreferencesStore,
+        notificationLyricsPreferencesStore = runtimeServices.notificationLyricsPreferencesStore,
         menuBarLyricsControlsPreferencesStore = runtimeServices.menuBarLyricsControlsPreferencesStore,
         autoPlayOnStartupPreferencesStore = runtimeServices.autoPlayOnStartupPreferencesStore,
+        volumeNormalizationPreferencesStore = runtimeServices.volumeNormalizationPreferencesStore,
         autoOpenPlayerOnStartupPreferencesStore = runtimeServices.autoOpenPlayerOnStartupPreferencesStore,
+        keepScreenOnInPlayerPreferencesStore = runtimeServices.keepScreenOnInPlayerPreferencesStore,
         windowClosePreferencesStore = runtimeServices.windowClosePreferencesStore,
         navidromeAudioQualityPreferencesStore = runtimeServices.navidromeAudioQualityPreferencesStore,
         playbackDecoderPreferencesStore = runtimeServices.playbackDecoderPreferencesStore,
         playerArtworkStylePreferencesStore = runtimeServices.playerArtworkStylePreferencesStore,
+        playerToolbarPreferencesStore = runtimeServices.playerToolbarPreferencesStore,
     )
     val appUpdateRepository = DefaultAppUpdateRepository(runtimeServices.lyricsHttpClient)
     NavidromeLocatorRuntime.install(
@@ -428,6 +460,7 @@ fun buildSharedGraph(
         artworkCacheStore = runtimeServices.artworkCacheStore,
     )
     val myRepository = RoomMyRepository(
+        navidromeStats = navidromeStats,
         database = database,
         secureCredentialStore = runtimeServices.secureCredentialStore,
         httpClient = runtimeServices.lyricsHttpClient,

@@ -94,10 +94,14 @@
     <string name="data_location_pending_cleanup_path">Old data awaiting cleanup: %1$s</string>
     <string name="player_startup_fullscreen_title">Open fullscreen player on startup</string>
     <string name="player_startup_fullscreen_hint">Open the fullscreen player after restoring the last song on startup.</string>
+    <string name="player_keep_screen_on_title">Keep screen on in fullscreen player</string>
+    <string name="player_keep_screen_on_hint">Keep the screen on in the fullscreen player so you can read lyrics.</string>
     <string name="player_artwork_style_record">Partially visible record</string>
     <string name="data_location_discard_permanently_action">Permanently discard</string>
     <string name="data_location_discard_confirmation_title">Permanently discard old data?</string>
     <string name="display_density_label">Pixel density</string>
+    <string name="volume_normalization_title">Volume normalization</string>
+    <string name="volume_normalization_hint">Use existing loudness information to reduce volume differences between tracks.</string>
     <string name="player_startup_autoplay_title">Play automatically on startup</string>
     <string name="player_artwork_style_title">Player artwork style</string>
     <string name="theme_preset_label">Preset theme</string>
@@ -127,6 +131,8 @@
     <string name="mac_menu_bar_lyrics_hint">Show lyrics and previous, play/pause, and next controls in the macOS menu bar.</string>
     <string name="player_lyrics_visibility_hint">Show lyrics below the artwork in the single-pane mobile player.</string>
     <string name="desktop_lyrics_settings_hint">Show lyrics in a system overlay, even when the app is in the background.</string>
+    <string name="notification_lyrics_settings_title">Notification lyrics</string>
+    <string name="notification_lyrics_settings_hint">Show the current lyric in the media notification. It may also appear on the lock screen and Bluetooth devices.</string>
     <string name="player_lyrics_visibility_title">Show lyrics on the player</string>
     <string name="storage_paths_title">Storage paths</string>
     <string name="display_system_resolution_dp">System resolution in dp</string>

@@ -1,26 +1,33 @@
 package top.iwesley.lyn.music.data.repository
 
+import top.iwesley.lyn.music.core.model.ReplayGainInfo
 import top.iwesley.lyn.music.core.model.AppLanguageRuntime
+import top.iwesley.lyn.music.core.model.PLAYBACK_SPEED_PRESETS
+import top.iwesley.lyn.music.core.model.formatPlaybackSpeed
 
 import top.iwesley.lyn.music.resources.*
 
 import androidx.room.Room
+import androidx.room.useWriterConnection
 import java.nio.file.Files
 import kotlin.io.path.absolutePathString
 import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +38,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import top.iwesley.lyn.music.core.model.DEFAULT_PLAYBACK_VOLUME
 import top.iwesley.lyn.music.core.model.DiagnosticLogLevel
 import top.iwesley.lyn.music.core.model.DiagnosticLogger
@@ -66,6 +74,262 @@ import top.iwesley.lyn.music.data.db.buildLynMusicDatabase
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackRepositoriesTest {
+    @Test
+    fun `play next edits the paused queue in place and keeps the new order across mode changes`() = runTest {
+        val database = createTestDatabase()
+        val gateway = FakePlaybackGateway()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        val (a, b, c, d) = sampleTracks(4)
+        try {
+            advanceUntilIdle()
+            assertFalse(repository.playNext(d, 0, a.id))
+            repository.playTracks(listOf(a, b, c), 0)
+            advanceUntilIdle()
+            gateway.updateState { it.copy(positionMs = 32_000L, isPlaying = false) }
+            advanceUntilIdle()
+            assertFalse(repository.playNext(a, 0, a.id))
+            assertFalse(repository.playNext(c, 0, b.id))
+            assertTrue(repository.playNext(d, 0, a.id))
+            assertTrue(repository.playNext(c, 0, a.id))
+            val snapshot = repository.snapshot.value
+            assertEquals(listOf(a, c, d, b), snapshot.queue)
+            assertEquals(snapshot.queue, snapshot.orderedQueue)
+            assertEquals(32_000L, snapshot.positionMs)
+            assertFalse(snapshot.isPlaying)
+            assertEquals(1, gateway.loadCalls.size)
+            assertTrue(gateway.seekCalls.isEmpty())
+            val saved = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(32_000L, saved.positionMs)
+            assertEquals(saved.queueTrackIds, saved.orderedQueueTrackIds)
+            assertTrue(repository.playNext(c, 0, a.id))
+            assertSame(snapshot, repository.snapshot.value)
+            repeat(3) { repository.cycleMode() }
+            assertEquals(snapshot.queue, repository.snapshot.value.queue)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `play next keeps the live queue if saving fails and never writes its cursor into the previous queue`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val gateway = FakePlaybackGateway()
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        val (a, b, c) = sampleTracks()
+        try {
+            advanceUntilIdle()
+            repository.playTracks(listOf(a, b), 0)
+            advanceUntilIdle()
+            val saved = database.playbackQueueSnapshotDao().get()
+            database.useWriterConnection { connection ->
+                connection.usePrepared("""
+                    CREATE TRIGGER reject_queue_edit BEFORE UPDATE OF queueTrackIds ON playback_queue_snapshot
+                    BEGIN SELECT RAISE(ABORT, 'forced queue update failure'); END
+                """.trimIndent()) { it.step() }
+            }
+            assertTrue(repository.playNext(c, 0, a.id))
+            assertEquals(listOf(a, c, b), repository.snapshot.value.queue)
+            assertTrue(repository.snapshot.value.isPlaying)
+            assertEquals(1, gateway.loadCalls.size)
+            repository.skipNext()
+            assertEquals(c, repository.snapshot.value.currentTrack)
+            assertEquals(saved, database.playbackQueueSnapshotDao().get())
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `cancelling play next caller keeps the edited queue and subsequent progress saves intact`() = runTest {
+        val database = createTestDatabase()
+        val gateway = FakePlaybackGateway()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        val (a, b, c) = sampleTracks()
+        try {
+            advanceUntilIdle()
+            repository.playTracks(listOf(a, b), 0)
+            advanceUntilIdle()
+            gateway.updateState { it.copy(positionMs = 7_000L) }
+            advanceUntilIdle()
+            // Hold the writer until the caller has gone away, leaving the service alive.
+            database.useWriterConnection {
+                val caller = launch(start = CoroutineStart.UNDISPATCHED) { repository.playNext(c, 0, a.id) }
+                assertEquals(listOf(a, c, b), repository.snapshot.value.queue)
+                caller.cancel()
+            }
+            advanceUntilIdle()
+            val saved = database.awaitSavedPosition(7_000L)
+            assertEquals(listOf(a.id, c.id, b.id), Json.decodeFromString<List<String>>(saved.queueTrackIds))
+            repository.skipNext()
+            advanceUntilIdle()
+            gateway.updateState { it.copy(positionMs = 12_000L) }
+            repository.pause()
+            val paused = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(1, paused.currentIndex)
+            assertEquals(12_000L, paused.positionMs)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `play next keeps duplicate occurrences and the paused local item when casting`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, FakePlaybackGateway(), FakePlaybackPreferencesStore(), scope)
+        val (x, y, z, w) = sampleTracks(4)
+        try {
+            advanceUntilIdle()
+            repository.prepareExternalPlaybackQueue(listOf(x, y, z), 0)
+            val before = repository.snapshot.value
+            assertTrue(repository.playNext(x, 2, z.id, requireLocalCurrent = false))
+            assertSame(before, repository.snapshot.value)
+
+            repository.prepareExternalPlaybackQueue(listOf(x, y, z, w), 0)
+            assertFalse(repository.playNext(w, 1, y.id))
+            assertTrue(repository.playNext(x, 2, z.id, requireLocalCurrent = false))
+            assertEquals(listOf(y, z, x, w), repository.snapshot.value.queue)
+            assertEquals(2, repository.snapshot.value.currentIndex)
+            assertEquals(2, database.playbackQueueSnapshotDao().get()?.currentIndex)
+
+            repository.playTracks(listOf(x, y, x, z, y, w), 2)
+            assertTrue(repository.playNext(y, 2, x.id))
+            assertEquals(listOf(x, y, x, y, z, w), repository.snapshot.value.queue)
+            assertEquals(2, repository.snapshot.value.currentIndex)
+            assertTrue(repository.playNext(x, 4, z.id, requireLocalCurrent = false))
+            assertEquals(listOf(y, x, y, z, x, w), repository.snapshot.value.queue)
+            assertEquals(1, repository.snapshot.value.currentIndex)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `play next preserves shuffle order and single repeat still requires a manual skip`() = runTest {
+        val database = createTestDatabase()
+        val gateway = FakePlaybackGateway()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        val tracks = sampleTracks(5)
+        try {
+            advanceUntilIdle()
+            repository.playTracks(tracks.take(4), 1)
+            repository.cycleMode()
+            val shuffled = repository.snapshot.value.queue
+            assertTrue(repository.playNext(shuffled.last(), 0, tracks[1].id))
+            assertEquals(listOf(shuffled[0], shuffled[3], shuffled[1], shuffled[2]), repository.snapshot.value.queue)
+            assertEquals(tracks.take(4), repository.snapshot.value.orderedQueue)
+            repository.cycleMode()
+            assertTrue(repository.playNext(tracks.last(), 0, tracks[1].id))
+            gateway.emitCompletion()
+            advanceUntilIdle()
+            assertEquals(tracks[1], repository.snapshot.value.currentTrack)
+            repository.skipNext()
+            assertEquals(tracks.last(), repository.snapshot.value.currentTrack)
+            repository.cycleMode()
+            assertEquals(listOf(tracks[0], tracks[1], tracks[4], tracks[2], tracks[3]), repository.snapshot.value.queue)
+            assertEquals(2, repository.snapshot.value.currentIndex)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `play next replaces partial restore mapping and restores the added online song`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val tracks = sampleTracks().take(2)
+        val remote = sampleNavidromeTrack()
+        database.trackDao().upsertAll(sampleTrackEntities(tracks))
+        database.playbackQueueSnapshotDao().upsert(PlaybackQueueSnapshotEntity(
+            queueTrackIds = "missing,track-1,track-2", orderedQueueTrackIds = "missing,track-1,track-2",
+            currentIndex = 2, positionMs = 11_000L, mode = PlaybackMode.ORDER.name, updatedAt = 1L,
+        ))
+        val repository = DefaultPlaybackRepository(database, FakePlaybackGateway(), FakePlaybackPreferencesStore(), scope)
+        try {
+            advanceUntilIdle()
+            assertTrue(repository.playNext(remote, 1, tracks[1].id))
+            val saved = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(1, saved.currentIndex)
+            assertEquals(11_000L, saved.positionMs)
+            assertEquals(trackIds(tracks + remote), Json.decodeFromString<List<String>>(saved.queueTrackIds))
+            repository.skipNext()
+            assertEquals(2, database.playbackQueueSnapshotDao().get()?.currentIndex)
+            repository.close()
+            val restored = DefaultPlaybackRepository(database, FakePlaybackGateway(), FakePlaybackPreferencesStore(), scope)
+            advanceUntilIdle()
+            assertEquals(remote.id, restored.snapshot.value.currentTrack?.id)
+            assertEquals(trackIds(tracks + remote), trackIds(restored.snapshot.value.queue))
+            restored.close()
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun playbackSpeedPresetsFollowThePlayerAcrossQueueChanges() = runTest {
+        val database = createTestDatabase()
+        val gateway = FakePlaybackGateway()
+        val preferences = FakePlaybackPreferencesStore()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, gateway, preferences, scope, hydrateImmediately = false)
+        try {
+            assertEquals(listOf("0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×"),
+                PLAYBACK_SPEED_PRESETS.map(::formatPlaybackSpeed))
+            repository.playTracks(sampleTracks(), 0)
+            advanceUntilIdle()
+            assertEquals(1f, repository.snapshot.value.playbackSpeed)
+            for (speed in PLAYBACK_SPEED_PRESETS) {
+                repository.setPlaybackSpeed(speed)
+                advanceUntilIdle()
+                assertEquals(speed, repository.snapshot.value.playbackSpeed)
+            }
+            repository.setPlaybackSpeed(1.1f)
+            repository.setPlaybackSpeed(Float.NaN)
+            assertEquals(2f, gateway.state.value.playbackSpeed)
+            assertEquals(1, gateway.loadCalls.size)
+            repository.pause()
+            repository.setPlaybackSpeed(1.5f)
+            advanceUntilIdle()
+            assertEquals(false, repository.snapshot.value.isPlaying)
+            repository.seekTo(5_000L)
+            repository.togglePlayPause()
+            repository.skipNext()
+            advanceUntilIdle()
+            gateway.emitCompletion()
+            advanceUntilIdle()
+            assertEquals(2, repository.snapshot.value.currentIndex)
+            assertEquals(1.5f, repository.snapshot.value.playbackSpeed)
+            repository.playTracks(listOf(sampleNavidromeTrack()), 0)
+            assertEquals(1.5f, repository.snapshot.value.playbackSpeed)
+            advanceUntilIdle()
+            gateway.updateState { it.copy(playbackSpeed = 1f) }
+            advanceUntilIdle()
+            assertEquals(1f, repository.snapshot.value.playbackSpeed)
+            assertTrue(preferences.persistedVolumes.isEmpty())
+        } finally {
+            repository.close()
+            scope.cancel()
+            advanceUntilIdle()
+            database.close()
+        }
+    }
+
     @Test
     fun `accepted server seek position is kept in paused snapshot and persisted cursor`() = runTest {
         val database = createTestDatabase()
@@ -331,8 +595,11 @@ class PlaybackRepositoriesTest {
 
             nowMs = 90_000L
             scope.cancel()
+            gateway.updateState { it.copy(positionMs = 90_000L) }
             repository.close()
 
+            assertEquals(90_000L, repository.snapshot.value.positionMs)
+            assertEquals(90_000L, database.playbackQueueSnapshotDao().get()?.positionMs)
             assertEquals(
                 listOf(
                     PlaybackStatsCall("now", "nav-track-1", 0L),
@@ -1032,12 +1299,178 @@ class PlaybackRepositoriesTest {
             repository.cycleMode()
             advanceUntilIdle()
             val snapshot = repository.snapshot.value
-            val persisted = database.playbackQueueSnapshotDao().get()
+            val persisted = database.playbackQueueSnapshotDao().get()!!
 
-            assertEquals(trackIds(snapshot.queue).joinToString(","), persisted?.queueTrackIds)
-            assertEquals(trackIds(tracks).joinToString(","), persisted?.orderedQueueTrackIds)
-            assertEquals("", persisted?.queueTracksJson)
-            assertEquals("", persisted?.orderedQueueTracksJson)
+            assertEquals(trackIds(snapshot.queue), Json.decodeFromString<List<String>>(persisted.queueTrackIds))
+            assertEquals(trackIds(tracks), Json.decodeFromString<List<String>>(persisted.orderedQueueTrackIds))
+            assertEquals("", persisted.queueTracksJson)
+            assertEquals("", persisted.orderedQueueTracksJson)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `queue ids preserve commas quotes backslashes and duplicates through shuffle and restart`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val preferences = FakePlaybackPreferencesStore()
+        val first = sampleTrack("track:mediastore:primary/a,b/hello, \"world\".mp3", "First")
+        val second = sampleTrack("track:local:music/one\\two.mp3", "Second")
+        val tracks = listOf(first, second, first)
+        database.trackDao().upsertAll(sampleTrackEntities(tracks.distinctBy { it.id }))
+        val repository = DefaultPlaybackRepository(database, FakePlaybackGateway(), preferences, scope)
+        try {
+            repository.playTracks(tracks, 0)
+            repository.cycleMode()
+            repository.seekTo(12_345L)
+            val shuffled = trackIds(repository.snapshot.value.queue)
+            repository.close()
+
+            val gateway = FakePlaybackGateway()
+            val restored = DefaultPlaybackRepository(database, gateway, preferences, scope)
+            try {
+                advanceUntilIdle()
+                assertEquals(shuffled, trackIds(restored.snapshot.value.queue))
+                assertEquals(trackIds(tracks), trackIds(restored.snapshot.value.orderedQueue))
+                assertEquals(first.id, gateway.loadCalls.single().track.id)
+                assertEquals(12_345L, gateway.loadCalls.single().startPositionMs)
+            } finally {
+                restored.close()
+            }
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `periodic progress uses elapsed time at all speeds and only updates the cursor`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val gateway = FakePlaybackGateway()
+        var nowMs = 0L
+        val repository = DefaultPlaybackRepository(
+            database, gateway, FakePlaybackPreferencesStore(), scope, currentTimeMillis = { nowMs },
+        )
+        try {
+            repository.playTracks(sampleTracks(1_200), 10)
+            advanceUntilIdle()
+            val initial = database.playbackQueueSnapshotDao().get()!!
+            var position = 0L
+            for (speed in listOf(0.5f, 1f, 2f)) {
+                repository.setPlaybackSpeed(speed)
+                nowMs += 9_999L
+                gateway.updateState { it.copy(positionMs = position + (9_999 * speed).toLong()) }
+                advanceUntilIdle()
+                assertEquals(position, database.playbackQueueSnapshotDao().get()?.positionMs)
+                nowMs++
+                position += (10_000 * speed).toLong()
+                gateway.updateState { it.copy(positionMs = position) }
+                advanceUntilIdle()
+                val saved = database.awaitSavedPosition(position)
+                assertEquals(initial.copy(positionMs = position, updatedAt = saved.updatedAt), saved)
+            }
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `pause and close save progress before the next interval and restore without autoplay`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val gateway = FakePlaybackGateway()
+        val preferences = FakePlaybackPreferencesStore()
+        val tracks = sampleTracks()
+        database.trackDao().upsertAll(sampleTrackEntities(tracks))
+        val repository = DefaultPlaybackRepository(database, gateway, preferences, scope)
+        try {
+            repository.playTracks(tracks, 1)
+            advanceUntilIdle()
+            gateway.updateState { it.copy(positionMs = 2_000L) }
+            repository.pause()
+            assertEquals(2_000L, repository.snapshot.value.positionMs)
+            assertEquals(2_000L, database.playbackQueueSnapshotDao().get()?.positionMs)
+            advanceUntilIdle()
+
+            repository.togglePlayPause()
+            advanceUntilIdle()
+            gateway.updateState { it.copy(isPlaying = false, positionMs = 4_000L) }
+            advanceUntilIdle()
+            database.awaitSavedPosition(4_000L)
+
+            repository.togglePlayPause()
+            gateway.updateState { it.copy(positionMs = 6_000L) }
+            repository.close()
+            val restoredGateway = FakePlaybackGateway()
+            val restored = DefaultPlaybackRepository(database, restoredGateway, preferences, scope)
+            try {
+                val call = restoredGateway.loadCalls.single()
+                assertEquals(tracks[1].id, call.track.id)
+                assertEquals(6_000L, call.startPositionMs)
+                assertEquals(false, call.playWhenReady)
+            } finally {
+                restored.close()
+            }
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `closing before the native seek callback keeps the requested position`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val native = FakePlaybackGateway()
+        val gateway = object : PlaybackGateway by native {
+            override suspend fun seekTo(positionMs: Long) = Unit
+        }
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        try {
+            repository.playTracks(sampleTracks(), 0)
+            native.updateState { it.copy(positionMs = 42_000L) }
+            advanceUntilIdle()
+            repository.seekTo(8_000L)
+            repository.pause()
+            advanceUntilIdle()
+            assertEquals(8_000L, repository.snapshot.value.positionMs)
+            // Rewriting both queues must use the same position as a cursor-only save.
+            repository.cycleMode()
+            assertEquals(8_000L, database.playbackQueueSnapshotDao().get()?.positionMs)
+            repository.close()
+            assertEquals(8_000L, database.playbackQueueSnapshotDao().get()?.positionMs)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `preparing a cast queue does not save the previous local playback position`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val gateway = FakePlaybackGateway()
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        try {
+            repository.playTracks(sampleTracks(), 0)
+            gateway.updateState { it.copy(positionMs = 23_000L) }
+            repository.pause()
+            repository.prepareExternalPlaybackQueue(sampleTracks(), 2)
+            gateway.updateState { it.copy(positionMs = 24_000L) }
+            advanceUntilIdle()
+            repository.close()
+            val saved = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(2, saved.currentIndex)
+            assertEquals(0L, saved.positionMs)
         } finally {
             repository.close()
             scope.cancel()
@@ -1194,7 +1627,7 @@ class PlaybackRepositoriesTest {
             advanceUntilIdle()
 
             val persisted = database.playbackQueueSnapshotDao().get()
-            assertEquals("nav-track-1,nav-track-2", persisted?.queueTrackIds)
+            assertEquals("""["nav-track-1","nav-track-2"]""", persisted?.queueTrackIds)
             assertEquals("", persisted?.orderedQueueTracksJson)
             assertEquals(true, persisted?.queueTracksJson?.contains("\"id\":\"nav-track-1\""))
             assertEquals(true, persisted?.queueTracksJson?.contains("\"id\":\"nav-track-2\""))
@@ -1215,6 +1648,7 @@ class PlaybackRepositoriesTest {
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
         val indexedOnlineTrack = sampleNavidromeTrack(id = "nav-track-1", songId = "song-1")
         val missingOnlineTrack = sampleNavidromeTrack(id = "nav-track-2", songId = "song-2")
+            .copy(replayGain = ReplayGainInfo(-5.0, 0.9))
         database.importSourceDao().upsert(
             sampleNavidromeSourceEntity("nav-source", ImportSourceIndexMode.ONLINE),
         )
@@ -1234,6 +1668,7 @@ class PlaybackRepositoriesTest {
             val persisted = database.playbackQueueSnapshotDao().get()
             assertEquals(false, persisted?.queueTracksJson?.contains("\"id\":\"nav-track-1\""))
             assertEquals(true, persisted?.queueTracksJson?.contains("\"id\":\"nav-track-2\""))
+            assertEquals(true, persisted?.queueTracksJson?.contains("\"rgTrackGain\":-5.0"))
             assertEquals("", persisted?.orderedQueueTracksJson)
         } finally {
             repository.close()
@@ -1339,7 +1774,7 @@ class PlaybackRepositoriesTest {
             advanceUntilIdle()
 
             val persisted = database.playbackQueueSnapshotDao().get()
-            assertEquals("track-local,nav-track-1", persisted?.queueTrackIds)
+            assertEquals("""["track-local","nav-track-1"]""", persisted?.queueTrackIds)
             assertEquals(false, persisted?.queueTracksJson?.contains("\"id\":\"track-local\""))
             assertEquals(true, persisted?.queueTracksJson?.contains("\"id\":\"nav-track-1\""))
             assertEquals("", persisted?.orderedQueueTracksJson)
@@ -1430,7 +1865,7 @@ class PlaybackRepositoriesTest {
     }
 
     @Test
-    fun `online skip before first content snapshot exists does not persist fallback json from cursor path`() = runTest {
+    fun `online queue is saved during a blocked first load and skip only updates the cursor`() = runTest {
         val database = createTestDatabase()
         val gateway = BlockingPlaybackGateway()
         val playbackPreferencesStore = FakePlaybackPreferencesStore()
@@ -1456,23 +1891,78 @@ class PlaybackRepositoriesTest {
             advanceUntilIdle()
 
             assertEquals("nav-track-1", repository.snapshot.value.currentTrack?.id)
-            assertNull(database.playbackQueueSnapshotDao().get())
+            val initial = database.awaitSavedPosition(0L)
+            assertEquals(0, initial.currentIndex)
+            assertTrue(initial.queueTracksJson.contains("\"id\":\"nav-track-2\""))
+            assertEquals("", initial.orderedQueueTracksJson)
 
-            val skipJob = launch { repository.skipNext() }
-            advanceUntilIdle()
-
+            repository.skipNext()
             assertEquals("nav-track-2", repository.snapshot.value.currentTrack?.id)
-            assertNull(database.playbackQueueSnapshotDao().get())
+            val skipped = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(initial.copy(currentIndex = 1, updatedAt = skipped.updatedAt), skipped)
 
             initialLoadGate.complete(Unit)
             playJob.join()
-            skipJob.join()
-            advanceUntilIdle()
+            assertEquals(skipped, database.playbackQueueSnapshotDao().get())
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
 
-            val persisted = database.playbackQueueSnapshotDao().get()
-            assertEquals(1, persisted?.currentIndex)
-            assertEquals(true, persisted?.queueTracksJson?.contains("\"id\":\"nav-track-2\""))
-            assertEquals("", persisted?.orderedQueueTracksJson)
+    @Test
+    fun `cancelling the first load leaves the queue and subsequent progress saves intact`() = runTest {
+        val database = createTestDatabase()
+        val gateway = BlockingPlaybackGateway()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        try {
+            val tracks = sampleTracks()
+            gateway.nextLoadGate = CompletableDeferred()
+            // Cancel before the repository dispatcher gets to start the save.
+            val caller = launch(start = CoroutineStart.UNDISPATCHED) { repository.playTracks(tracks, 0) }
+            caller.cancel()
+            repository.skipNext()
+            caller.join()
+            advanceUntilIdle()
+            val saved = database.awaitSavedPosition(0L)
+            assertEquals(trackIds(tracks), Json.decodeFromString<List<String>>(saved.queueTrackIds))
+            assertEquals(1, saved.currentIndex)
+
+            gateway.updateState { it.copy(positionMs = 7_000L) }
+            repository.pause()
+            val paused = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(1, paused.currentIndex)
+            assertEquals(7_000L, paused.positionMs)
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `a superseded queue cannot overwrite its replacement when the first load finishes late`() = runTest {
+        val database = createTestDatabase()
+        val gateway = BlockingPlaybackGateway()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val repository = DefaultPlaybackRepository(database, gateway, FakePlaybackPreferencesStore(), scope)
+        try {
+            val gate = CompletableDeferred<Unit>()
+            gateway.nextLoadGate = gate
+            val first = launch(start = CoroutineStart.UNDISPATCHED) { repository.playTracks(sampleTracks(), 0) }
+            val replacement = sampleTracks(2).reversed()
+            repository.playTracks(replacement, 1)
+            repository.seekTo(9_000L)
+            val saved = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(trackIds(replacement), Json.decodeFromString<List<String>>(saved.queueTrackIds))
+            assertEquals(1, saved.currentIndex)
+            assertEquals(9_000L, saved.positionMs)
+
+            gate.complete(Unit)
+            first.join()
+            assertEquals(saved, database.playbackQueueSnapshotDao().get())
         } finally {
             repository.close()
             scope.cancel()
@@ -1590,6 +2080,11 @@ class PlaybackRepositoriesTest {
                 startIndex = 0,
             )
             advanceUntilIdle()
+            assertTrue(repository.playNext(sampleTracks().last(), 0, repository.snapshot.value.currentTrack!!.id))
+            assertEquals(2, repository.snapshot.value.queue.size)
+            gateway.updateState { it.copy(positionMs = 8_000L, isPlaying = false) }
+            advanceUntilIdle()
+            repository.close()
 
             val persisted = database.playbackQueueSnapshotDao().get()
             assertEquals("track-1", persisted?.queueTrackIds)
@@ -1916,6 +2411,8 @@ class PlaybackRepositoriesTest {
                         "artworkLocator": "lynmusic-cover://nav-source/cover-2",
                         "albumId": "album-remote",
                         "artistId": "artist-remote",
+                        "rgTrackGain": -4.25,
+                        "rgTrackPeak": 0.95,
                         "remoteFavoriteHint": true
                       }
                     ]
@@ -1970,6 +2467,7 @@ class PlaybackRepositoriesTest {
             )
             assertEquals("album-remote", snapshot.currentTrack?.albumId)
             assertEquals("artist-remote", snapshot.currentTrack?.artistId)
+            assertEquals(ReplayGainInfo(-4.25, 0.95), snapshot.currentTrack?.replayGain)
             assertEquals(true, snapshot.currentTrack?.remoteFavoriteHint)
             assertEquals(42_000L, snapshot.positionMs)
             assertEquals("nav-track-2", gateway.loadCalls.single().track.id)
@@ -2165,6 +2663,50 @@ class PlaybackRepositoriesTest {
             assertEquals(2, snapshot.currentIndex)
             assertEquals("track-5", snapshot.currentTrack?.id)
             assertEquals("track-5", gateway.loadCalls.single().track.id)
+            assertEquals(11_000L, gateway.loadCalls.single().startPositionMs)
+            repository.seekTo(22_000L)
+            repository.close()
+            assertEquals(4, database.playbackQueueSnapshotDao().get()?.currentIndex)
+
+            val restored = DefaultPlaybackRepository(database, FakePlaybackGateway(), playbackPreferencesStore, scope)
+            try {
+                assertEquals("track-5", restored.snapshot.value.currentTrack?.id)
+                assertEquals(22_000L, restored.snapshot.value.positionMs)
+            } finally {
+                restored.close()
+            }
+        } finally {
+            repository.close()
+            scope.cancel()
+            database.close()
+        }
+    }
+
+    @Test
+    fun `shuffle to repeat one preserves unavailable tracks and the original cursor mapping`() = runTest {
+        val database = createTestDatabase()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val tracks = sampleTracks()
+        database.trackDao().upsertAll(sampleTrackEntities(tracks.take(2)))
+        val initial = PlaybackQueueSnapshotEntity(
+            queueTrackIds = """["track-3","track-2","track-1"]""",
+            orderedQueueTrackIds = """["track-1","track-2","track-3"]""",
+            currentIndex = 1,
+            positionMs = 11_000L,
+            mode = PlaybackMode.SHUFFLE.name,
+            updatedAt = 1L,
+        )
+        database.playbackQueueSnapshotDao().upsert(initial)
+        val repository = DefaultPlaybackRepository(database, FakePlaybackGateway(), FakePlaybackPreferencesStore(), scope)
+        try {
+            assertEquals(0, repository.snapshot.value.currentIndex)
+            repository.cycleMode()
+            val saved = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(initial.copy(mode = PlaybackMode.REPEAT_ONE.name, updatedAt = saved.updatedAt), saved)
+
+            repository.skipNext()
+            assertEquals("track-1", repository.snapshot.value.currentTrack?.id)
+            assertEquals(2, database.playbackQueueSnapshotDao().get()?.currentIndex)
         } finally {
             repository.close()
             scope.cancel()
@@ -2209,6 +2751,8 @@ class PlaybackRepositoriesTest {
             assertEquals(1, snapshot.currentIndex)
             assertEquals("track-3", snapshot.currentTrack?.id)
             assertEquals("track-3", gateway.loadCalls.single().track.id)
+            assertEquals(0L, snapshot.positionMs)
+            assertEquals(0L, gateway.loadCalls.single().startPositionMs)
         } finally {
             repository.close()
             scope.cancel()
@@ -2248,6 +2792,8 @@ class PlaybackRepositoriesTest {
             assertEquals(0, snapshot.currentIndex)
             assertEquals("track-1", snapshot.currentTrack?.id)
             assertEquals("track-1", gateway.loadCalls.single().track.id)
+            assertEquals(0L, snapshot.positionMs)
+            assertEquals(0L, gateway.loadCalls.single().startPositionMs)
         } finally {
             repository.close()
             scope.cancel()
@@ -2442,19 +2988,26 @@ class PlaybackRepositoriesTest {
             val firstSkipJob = launch { repository.skipNext() }
             advanceUntilIdle()
 
+            gateway.updateState { it.copy(isPlaying = false, positionMs = 22_000L) }
+            advanceUntilIdle()
             val secondSkipJob = launch { repository.skipNext() }
             advanceUntilIdle()
+            secondSkipJob.join()
+            gateway.updateState { it.copy(positionMs = 3_000L) }
+            repository.pause()
 
             assertEquals("track-3", repository.snapshot.value.currentTrack?.id)
             assertEquals(listOf("track-1", "track-2", "track-3"), gateway.loadCalls.map { it.track.id })
 
             firstSkipGate.complete(Unit)
             firstSkipJob.join()
-            secondSkipJob.join()
             advanceUntilIdle()
 
             assertEquals("track-3", repository.snapshot.value.currentTrack?.id)
             assertEquals("track-3", gateway.appliedTrackIds.last())
+            val saved = database.playbackQueueSnapshotDao().get()!!
+            assertEquals(2, saved.currentIndex)
+            assertEquals(3_000L, saved.positionMs)
         } finally {
             repository.close()
             scope.cancel()
@@ -3220,6 +3773,17 @@ private class RepeatingErrorPlaybackGateway(
 
 }
 
+private suspend fun LynMusicDatabase.awaitSavedPosition(positionMs: Long) = withContext(Dispatchers.Default) {
+    withTimeout(5_000L) {
+        var saved = playbackQueueSnapshotDao().get()
+        while (saved == null || saved.positionMs != positionMs) {
+            delay(10L)
+            saved = playbackQueueSnapshotDao().get()
+        }
+        saved
+    }
+}
+
 private fun createTestDatabase(): LynMusicDatabase {
     val path = Files.createTempFile("lynmusic-playback", ".db")
     return buildLynMusicDatabase(
@@ -3377,12 +3941,14 @@ private class FakePlaybackPreferencesStore(
     private val mutableUseSambaCache = MutableStateFlow(false)
     private val mutablePlaybackVolume = MutableStateFlow(initialPlaybackVolume ?: DEFAULT_PLAYBACK_VOLUME)
     private val mutableAutoPlayOnStartup = MutableStateFlow(autoPlayOnStartup)
+    private val mutableVolumeNormalization = MutableStateFlow(false)
 
     val persistedVolumes = mutableListOf<Float>()
 
     override val useSambaCache: StateFlow<Boolean> = mutableUseSambaCache.asStateFlow()
     override val playbackVolume: StateFlow<Float> = mutablePlaybackVolume.asStateFlow()
     override val autoPlayOnStartup: StateFlow<Boolean> = mutableAutoPlayOnStartup.asStateFlow()
+    override val volumeNormalization: StateFlow<Boolean> = mutableVolumeNormalization.asStateFlow()
 
     override suspend fun setUseSambaCache(enabled: Boolean) {
         mutableUseSambaCache.value = enabled
@@ -3396,6 +3962,10 @@ private class FakePlaybackPreferencesStore(
 
     override suspend fun setAutoPlayOnStartup(enabled: Boolean) {
         mutableAutoPlayOnStartup.value = enabled
+    }
+
+    override suspend fun setVolumeNormalization(enabled: Boolean) {
+        mutableVolumeNormalization.value = enabled
     }
 }
 
@@ -3465,6 +4035,10 @@ private class FakePlaybackGateway(
         eventLog += "setVolume"
         volumeCalls += volume
         mutableState.value = mutableState.value.copy(volume = volume)
+    }
+
+    override suspend fun setPlaybackSpeed(speed: Float) {
+        mutableState.value = mutableState.value.copy(playbackSpeed = speed)
     }
 
     override suspend fun release() {

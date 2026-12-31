@@ -15,8 +15,10 @@ import top.iwesley.lyn.music.core.model.AppThemeTextPalette
 import top.iwesley.lyn.music.core.model.AppThemeTextPalettePreferences
 import top.iwesley.lyn.music.core.model.AppThemeTokens
 import top.iwesley.lyn.music.core.model.AutoPlayOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.VolumeNormalizationPreferencesStore
 import top.iwesley.lyn.music.core.model.AutoOpenPlayerOnStartupPreferencesStore
 import top.iwesley.lyn.music.core.model.CompactPlayerLyricsPreferencesStore
+import top.iwesley.lyn.music.core.model.DEFAULT_PLAYER_ARTWORK_STYLE
 import top.iwesley.lyn.music.core.model.DesktopLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.DesktopVlcPreferencesStore
 import top.iwesley.lyn.music.core.model.LyricsResponseFormat
@@ -184,6 +186,28 @@ class SettingsRepositoryTest {
     }
 
     @Test
+    fun normalizationUsesThePlaybackPreferenceInBothDirections() = runTest {
+        val database = createSettingsTestDatabase()
+        try {
+            val preferences = FakePreferencesStore()
+            val repository = DefaultSettingsRepository(
+                database = database,
+                sambaCachePreferencesStore = preferences,
+                themePreferencesStore = preferences,
+                desktopVlcPreferencesStore = preferences,
+                volumeNormalizationPreferencesStore = preferences,
+            )
+            assertEquals(false, repository.volumeNormalization.value)
+            repository.setVolumeNormalization(true)
+            assertEquals(true, preferences.volumeNormalization.value)
+            preferences.setVolumeNormalization(false)
+            assertEquals(false, repository.volumeNormalization.value)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
     fun `auto play on startup preference defaults to false`() = runTest {
         val database = createSettingsTestDatabase()
         val preferences = FakePreferencesStore()
@@ -331,7 +355,7 @@ class SettingsRepositoryTest {
     }
 
     @Test
-    fun `player artwork style preference defaults to vinyl`() = runTest {
+    fun `player artwork style preference defaults to minimal cover`() = runTest {
         val database = createSettingsTestDatabase()
         val preferences = FakePreferencesStore()
         val repository = DefaultSettingsRepository(
@@ -342,7 +366,7 @@ class SettingsRepositoryTest {
             playerArtworkStylePreferencesStore = preferences,
         )
 
-        assertEquals(PlayerArtworkStyle.VINYL, repository.playerArtworkStyle.value)
+        assertEquals(PlayerArtworkStyle.MINIMAL_COVER, repository.playerArtworkStyle.value)
     }
 
     @Test
@@ -719,6 +743,7 @@ private fun createSettingsTestDatabase(): LynMusicDatabase {
 
 private class FakePreferencesStore : SambaCachePreferencesStore, ThemePreferencesStore, DesktopVlcPreferencesStore,
     AutoPlayOnStartupPreferencesStore, AutoOpenPlayerOnStartupPreferencesStore, WindowClosePreferencesStore,
+    VolumeNormalizationPreferencesStore,
     CompactPlayerLyricsPreferencesStore, DesktopLyricsPreferencesStore, MenuBarLyricsControlsPreferencesStore,
     NavidromeAudioQualityPreferencesStore, PlaybackDecoderPreferencesStore, PlayerArtworkStylePreferencesStore {
     override val useSambaCache = MutableStateFlow(true)
@@ -726,10 +751,11 @@ private class FakePreferencesStore : SambaCachePreferencesStore, ThemePreference
     override val showDesktopLyrics = MutableStateFlow(false)
     override val showMenuBarLyricsControls = MutableStateFlow(false)
     override val autoPlayOnStartup = MutableStateFlow(false)
+    override val volumeNormalization = MutableStateFlow(false)
     override val autoOpenPlayerOnStartup = MutableStateFlow(false)
     override val minimizeWindowOnClose = MutableStateFlow(true)
     override val useAndroidExtensionDecoder = MutableStateFlow(false)
-    override val playerArtworkStyle = MutableStateFlow(PlayerArtworkStyle.VINYL)
+    override val playerArtworkStyle = MutableStateFlow(DEFAULT_PLAYER_ARTWORK_STYLE)
     override val navidromeWifiAudioQuality = MutableStateFlow(NavidromeAudioQuality.Original)
     override val navidromeMobileAudioQuality = MutableStateFlow(NavidromeAudioQuality.Kbps192)
     override val selectedTheme = MutableStateFlow(AppThemeId.Ocean)
@@ -753,6 +779,10 @@ private class FakePreferencesStore : SambaCachePreferencesStore, ThemePreference
 
     override suspend fun setShowMenuBarLyricsControls(enabled: Boolean) {
         showMenuBarLyricsControls.value = enabled
+    }
+
+    override suspend fun setVolumeNormalization(enabled: Boolean) {
+        volumeNormalization.value = enabled
     }
 
     override suspend fun setAutoPlayOnStartup(enabled: Boolean) {

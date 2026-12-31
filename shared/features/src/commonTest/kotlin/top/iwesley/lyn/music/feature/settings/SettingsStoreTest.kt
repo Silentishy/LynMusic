@@ -47,6 +47,7 @@ import top.iwesley.lyn.music.core.model.DeviceInfoGateway
 import top.iwesley.lyn.music.core.model.DeviceInfoSnapshot
 import top.iwesley.lyn.music.core.model.DesktopLyricsPlatformService
 import top.iwesley.lyn.music.core.model.DEFAULT_MINIMIZE_WINDOW_ON_CLOSE
+import top.iwesley.lyn.music.core.model.DEFAULT_PLAYER_ARTWORK_STYLE
 import top.iwesley.lyn.music.core.model.LyricsShareFontLibraryPlatformService
 import top.iwesley.lyn.music.core.model.LyricsShareFontKind
 import top.iwesley.lyn.music.core.model.LyricsShareFontOption
@@ -57,6 +58,9 @@ import top.iwesley.lyn.music.core.model.LyricsSourceDefinition
 import top.iwesley.lyn.music.core.model.LynMusicUpdateLinks
 import top.iwesley.lyn.music.core.model.NavidromeAudioQuality
 import top.iwesley.lyn.music.core.model.PlayerArtworkStyle
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferences
+import top.iwesley.lyn.music.core.model.PlayerToolbarAction
+import top.iwesley.lyn.music.core.model.PlayerToolbarMode
 import top.iwesley.lyn.music.core.model.RequestMethod
 import top.iwesley.lyn.music.core.model.VlcPathPickerPlatformService
 import top.iwesley.lyn.music.core.model.WorkflowLyricsConfig
@@ -294,6 +298,46 @@ class SettingsStoreTest : UiResourceTest() {
         assertFalse(store.state.value.importingLyricsShareFont)
         assertLocalizedEquals(listOf<SettingsEffect>(SettingsEffect.LyricsShareFontsChanged), effects)
         effectJob.cancel()
+        scope.cancel()
+    }
+
+    @Test
+    fun keepScreenOnInPlayerRestoresAndUpdatesIndependentlyOfStartup() = runTest {
+        val repository = FakeSettingsRepository()
+        val store = SettingsStore(repository, backgroundScope)
+        assertFalse(store.state.value.keepScreenOnInPlayer)
+
+        store.dispatch(SettingsIntent.KeepScreenOnInPlayerChanged(true))
+        runCurrent()
+        assertTrue(repository.keepScreenOnInPlayer.value)
+        assertTrue(store.state.value.keepScreenOnInPlayer)
+        assertFalse(store.state.value.autoOpenPlayerOnStartup)
+
+        val restored = SettingsStore(repository, backgroundScope)
+        assertTrue(restored.state.value.keepScreenOnInPlayer)
+        restored.dispatch(SettingsIntent.KeepScreenOnInPlayerChanged(false))
+        runCurrent()
+        assertFalse(repository.keepScreenOnInPlayer.value)
+        assertFalse(restored.state.value.keepScreenOnInPlayer)
+    }
+
+    @Test
+    fun `notification lyrics work without desktop lyrics permission`() = runTest {
+        val repository = FakeSettingsRepository()
+        val desktop = FakeDesktopLyricsPlatformService(permission = false)
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val store = SettingsStore(repository, scope, desktopLyricsPlatformService = desktop)
+        advanceUntilIdle()
+        assertFalse(store.state.value.showNotificationLyrics)
+        store.dispatch(SettingsIntent.ShowNotificationLyricsChanged(true))
+        advanceUntilIdle()
+        assertTrue(repository.showNotificationLyrics.value)
+        assertTrue(store.state.value.showNotificationLyrics)
+        assertFalse(store.state.value.showDesktopLyrics)
+        assertTrue(desktop.enabledCalls.isEmpty())
+        repository.setShowNotificationLyrics(false)
+        advanceUntilIdle()
+        assertFalse(store.state.value.showNotificationLyrics)
         scope.cancel()
     }
 
@@ -601,6 +645,27 @@ class SettingsStoreTest : UiResourceTest() {
     }
 
     @Test
+    fun `updating volume normalization preference writes through immediately`() = runTest {
+        val repository = FakeSettingsRepository()
+        val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
+        val store = SettingsStore(repository, scope)
+
+        advanceUntilIdle()
+        assertFalse(store.state.value.volumeNormalization)
+
+        store.dispatch(SettingsIntent.VolumeNormalizationChanged(true))
+        advanceUntilIdle()
+        assertTrue(store.state.value.volumeNormalization)
+        assertTrue(repository.currentVolumeNormalization())
+
+        store.dispatch(SettingsIntent.VolumeNormalizationChanged(false))
+        advanceUntilIdle()
+        assertFalse(store.state.value.volumeNormalization)
+        assertFalse(repository.currentVolumeNormalization())
+        scope.cancel()
+    }
+
+    @Test
     fun `auto open player on startup preference defaults to false`() = runTest {
         val repository = FakeSettingsRepository()
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
@@ -840,11 +905,32 @@ class SettingsStoreTest : UiResourceTest() {
     }
 
     @Test
+    fun playerToolbarPreservesCustomOrderWhenSwitchingModes() = runTest {
+        val repository = FakeSettingsRepository()
+        val store = SettingsStore(repository, backgroundScope)
+        val custom = PlayerToolbarPreferences(
+            PlayerToolbarMode.DOUBLE,
+            listOf(PlayerToolbarAction.ALBUM, PlayerToolbarAction.SPEED),
+        )
+        assertLocalizedEquals(PlayerToolbarPreferences(), store.state.value.playerToolbar)
+        store.dispatch(SettingsIntent.PlayerToolbarChanged(custom))
+        runCurrent()
+        assertLocalizedEquals(custom, store.state.value.playerToolbar)
+        store.dispatch(SettingsIntent.PlayerToolbarChanged(custom.copy(mode = PlayerToolbarMode.SIMPLE)))
+        runCurrent()
+        assertLocalizedEquals(custom.actions, repository.playerToolbar.value.actions)
+        val reopened = SettingsStore(repository, backgroundScope)
+        assertLocalizedEquals(PlayerToolbarMode.SIMPLE, reopened.state.value.playerToolbar.mode)
+        assertLocalizedEquals(custom.actions, reopened.state.value.playerToolbar.actions)
+    }
+
+    @Test
     fun `store loads persisted player artwork style`() = runTest {
         val repository = FakeSettingsRepository(playerArtworkStyle = PlayerArtworkStyle.HALF_RECORD)
         val scope = CoroutineScope(StandardTestDispatcher(testScheduler) + SupervisorJob())
         val store = SettingsStore(repository, scope)
 
+        assertLocalizedEquals(PlayerArtworkStyle.HALF_RECORD, store.state.value.playerArtworkStyle)
         advanceUntilIdle()
 
         assertLocalizedEquals(PlayerArtworkStyle.HALF_RECORD, store.state.value.playerArtworkStyle)
@@ -858,13 +944,13 @@ class SettingsStoreTest : UiResourceTest() {
         val store = SettingsStore(repository, scope)
 
         advanceUntilIdle()
-        assertLocalizedEquals(PlayerArtworkStyle.VINYL, store.state.value.playerArtworkStyle)
+        assertLocalizedEquals(PlayerArtworkStyle.MINIMAL_COVER, store.state.value.playerArtworkStyle)
 
-        store.dispatch(SettingsIntent.PlayerArtworkStyleChanged(PlayerArtworkStyle.MINIMAL_COVER))
+        store.dispatch(SettingsIntent.PlayerArtworkStyleChanged(PlayerArtworkStyle.VINYL))
         advanceUntilIdle()
 
-        assertLocalizedEquals(PlayerArtworkStyle.MINIMAL_COVER, store.state.value.playerArtworkStyle)
-        assertLocalizedEquals(PlayerArtworkStyle.MINIMAL_COVER, repository.currentPlayerArtworkStyle())
+        assertLocalizedEquals(PlayerArtworkStyle.VINYL, store.state.value.playerArtworkStyle)
+        assertLocalizedEquals(PlayerArtworkStyle.VINYL, repository.currentPlayerArtworkStyle())
         scope.cancel()
     }
 
@@ -2234,10 +2320,11 @@ private class FakeSettingsRepository(
     showDesktopLyrics: Boolean = false,
     showMenuBarLyricsControls: Boolean = false,
     autoPlayOnStartup: Boolean = false,
+    volumeNormalization: Boolean = false,
     autoOpenPlayerOnStartup: Boolean = false,
     minimizeWindowOnClose: Boolean = DEFAULT_MINIMIZE_WINDOW_ON_CLOSE,
     useAndroidExtensionDecoder: Boolean = false,
-    playerArtworkStyle: PlayerArtworkStyle = PlayerArtworkStyle.VINYL,
+    playerArtworkStyle: PlayerArtworkStyle = DEFAULT_PLAYER_ARTWORK_STYLE,
     appDisplayScalePreset: AppDisplayScalePreset = AppDisplayScalePreset.Default,
     navidromeWifiAudioQuality: NavidromeAudioQuality = NavidromeAudioQuality.Original,
     navidromeMobileAudioQuality: NavidromeAudioQuality = NavidromeAudioQuality.Kbps192,
@@ -2258,10 +2345,12 @@ private class FakeSettingsRepository(
     private val mutableShowDesktopLyrics = MutableStateFlow(showDesktopLyrics)
     private val mutableShowMenuBarLyricsControls = MutableStateFlow(showMenuBarLyricsControls)
     private val mutableAutoPlayOnStartup = MutableStateFlow(autoPlayOnStartup)
+    private val mutableVolumeNormalization = MutableStateFlow(volumeNormalization)
     private val mutableAutoOpenPlayerOnStartup = MutableStateFlow(autoOpenPlayerOnStartup)
     private val mutableMinimizeWindowOnClose = MutableStateFlow(minimizeWindowOnClose)
     private val mutableUseAndroidExtensionDecoder = MutableStateFlow(useAndroidExtensionDecoder)
     private val mutablePlayerArtworkStyle = MutableStateFlow(playerArtworkStyle)
+    override val playerToolbar = MutableStateFlow(PlayerToolbarPreferences())
     private val mutableAppDisplayScalePreset = MutableStateFlow(appDisplayScalePreset)
     private val mutableNavidromeWifiAudioQuality = MutableStateFlow(navidromeWifiAudioQuality)
     private val mutableNavidromeMobileAudioQuality = MutableStateFlow(navidromeMobileAudioQuality)
@@ -2277,10 +2366,13 @@ private class FakeSettingsRepository(
     override val lyricsSources: Flow<List<LyricsSourceDefinition>> = mutableSources.asStateFlow()
     override val useSambaCache: StateFlow<Boolean> = mutableUseSambaCache.asStateFlow()
     override val showCompactPlayerLyrics: StateFlow<Boolean> = mutableShowCompactPlayerLyrics.asStateFlow()
+    override val showNotificationLyrics = MutableStateFlow(false)
+    override val keepScreenOnInPlayer = MutableStateFlow(false)
     override val showDesktopLyrics: StateFlow<Boolean> = mutableShowDesktopLyrics.asStateFlow()
     override val showMenuBarLyricsControls: StateFlow<Boolean> =
         mutableShowMenuBarLyricsControls.asStateFlow()
     override val autoPlayOnStartup: StateFlow<Boolean> = mutableAutoPlayOnStartup.asStateFlow()
+    override val volumeNormalization: StateFlow<Boolean> = mutableVolumeNormalization.asStateFlow()
     override val autoOpenPlayerOnStartup: StateFlow<Boolean> =
         mutableAutoOpenPlayerOnStartup.asStateFlow()
     override val minimizeWindowOnClose: StateFlow<Boolean> = mutableMinimizeWindowOnClose.asStateFlow()
@@ -2307,6 +2399,7 @@ private class FakeSettingsRepository(
     fun currentShowDesktopLyrics(): Boolean = mutableShowDesktopLyrics.value
     fun currentShowMenuBarLyricsControls(): Boolean = mutableShowMenuBarLyricsControls.value
     fun currentAutoPlayOnStartup(): Boolean = mutableAutoPlayOnStartup.value
+    fun currentVolumeNormalization(): Boolean = mutableVolumeNormalization.value
     fun currentAutoOpenPlayerOnStartup(): Boolean = mutableAutoOpenPlayerOnStartup.value
     fun currentMinimizeWindowOnClose(): Boolean = mutableMinimizeWindowOnClose.value
     fun currentUseAndroidExtensionDecoder(): Boolean = mutableUseAndroidExtensionDecoder.value
@@ -2329,6 +2422,10 @@ private class FakeSettingsRepository(
         mutableShowCompactPlayerLyrics.value = enabled
     }
 
+    override suspend fun setShowNotificationLyrics(enabled: Boolean) {
+        showNotificationLyrics.value = enabled
+    }
+
     override suspend fun setShowDesktopLyrics(enabled: Boolean) {
         mutableShowDesktopLyrics.value = enabled
     }
@@ -2339,6 +2436,14 @@ private class FakeSettingsRepository(
 
     override suspend fun setAutoPlayOnStartup(enabled: Boolean) {
         mutableAutoPlayOnStartup.value = enabled
+    }
+
+    override suspend fun setVolumeNormalization(enabled: Boolean) {
+        mutableVolumeNormalization.value = enabled
+    }
+
+    override suspend fun setKeepScreenOnInPlayer(enabled: Boolean) {
+        keepScreenOnInPlayer.value = enabled
     }
 
     override suspend fun setAutoOpenPlayerOnStartup(enabled: Boolean) {
@@ -2352,6 +2457,10 @@ private class FakeSettingsRepository(
 
     override suspend fun setUseAndroidExtensionDecoder(enabled: Boolean) {
         mutableUseAndroidExtensionDecoder.value = enabled
+    }
+
+    override suspend fun setPlayerToolbar(preferences: PlayerToolbarPreferences) {
+        playerToolbar.value = preferences
     }
 
     override suspend fun setPlayerArtworkStyle(style: PlayerArtworkStyle) {

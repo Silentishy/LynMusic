@@ -36,6 +36,7 @@ import top.iwesley.lyn.music.core.model.DeviceInfoGateway
 import top.iwesley.lyn.music.core.model.DeviceInfoSnapshot
 import top.iwesley.lyn.music.core.model.DesktopLyricsPlatformService
 import top.iwesley.lyn.music.core.model.DEFAULT_MINIMIZE_WINDOW_ON_CLOSE
+import top.iwesley.lyn.music.core.model.DEFAULT_PLAYER_ARTWORK_STYLE
 import top.iwesley.lyn.music.core.model.LyricsShareFontLibraryPlatformService
 import top.iwesley.lyn.music.core.model.LyricsShareFontOption
 import top.iwesley.lyn.music.core.model.LyricsShareFontPreferencesStore
@@ -44,6 +45,7 @@ import top.iwesley.lyn.music.core.model.LyricsSourceDefinition
 import top.iwesley.lyn.music.core.model.LyricsSourceConfig
 import top.iwesley.lyn.music.core.model.NavidromeAudioQuality
 import top.iwesley.lyn.music.core.model.PlayerArtworkStyle
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferences
 import top.iwesley.lyn.music.core.model.RequestMethod
 import top.iwesley.lyn.music.core.model.UnsupportedAppStorageGateway
 import top.iwesley.lyn.music.core.model.UnsupportedAppDataLocationPlatformService
@@ -88,15 +90,19 @@ data class SettingsState(
     val useSambaCache: Boolean = false,
     val showCompactPlayerLyrics: Boolean = false,
     val showDesktopLyrics: Boolean = false,
+    val showNotificationLyrics: Boolean = false,
     val showMenuBarLyricsControls: Boolean = false,
     val autoPlayOnStartup: Boolean = false,
+    val volumeNormalization: Boolean = false,
     val autoOpenPlayerOnStartup: Boolean = false,
+    val keepScreenOnInPlayer: Boolean = false,
     val minimizeWindowOnClose: Boolean = DEFAULT_MINIMIZE_WINDOW_ON_CLOSE,
     val appDisplayScalePreset: AppDisplayScalePreset = AppDisplayScalePreset.Default,
     val navidromeWifiAudioQuality: NavidromeAudioQuality = NavidromeAudioQuality.Original,
     val navidromeMobileAudioQuality: NavidromeAudioQuality = NavidromeAudioQuality.Kbps192,
     val useAndroidExtensionDecoder: Boolean = false,
-    val playerArtworkStyle: PlayerArtworkStyle = PlayerArtworkStyle.VINYL,
+    val playerArtworkStyle: PlayerArtworkStyle = DEFAULT_PLAYER_ARTWORK_STYLE,
+    val playerToolbar: PlayerToolbarPreferences = PlayerToolbarPreferences(),
     val supportsLyricsShareFontImport: Boolean = false,
     val importedLyricsShareFonts: List<LyricsShareFontOption> = emptyList(),
     val lyricsShareFontsLoading: Boolean = false,
@@ -150,10 +156,13 @@ sealed interface SettingsIntent {
     data class UseSambaCacheChanged(val value: Boolean) : SettingsIntent
     data class ShowCompactPlayerLyricsChanged(val value: Boolean) : SettingsIntent
     data class ShowDesktopLyricsChanged(val value: Boolean) : SettingsIntent
+    data class ShowNotificationLyricsChanged(val value: Boolean) : SettingsIntent
     data class ShowMenuBarLyricsControlsChanged(val value: Boolean) : SettingsIntent
     data object RecheckDesktopLyricsPermission : SettingsIntent
     data class AutoPlayOnStartupChanged(val value: Boolean) : SettingsIntent
+    data class VolumeNormalizationChanged(val value: Boolean) : SettingsIntent
     data class AutoOpenPlayerOnStartupChanged(val value: Boolean) : SettingsIntent
+    data class KeepScreenOnInPlayerChanged(val value: Boolean) : SettingsIntent
     data class MinimizeWindowOnCloseChanged(
         val value: Boolean,
         val revision: Long = 0L,
@@ -163,6 +172,7 @@ sealed interface SettingsIntent {
     data class NavidromeMobileAudioQualityChanged(val value: NavidromeAudioQuality) : SettingsIntent
     data class AndroidExtensionDecoderChanged(val value: Boolean) : SettingsIntent
     data class PlayerArtworkStyleChanged(val value: PlayerArtworkStyle) : SettingsIntent
+    data class PlayerToolbarChanged(val value: PlayerToolbarPreferences) : SettingsIntent
     data class ThemeSelected(val value: AppThemeId) : SettingsIntent
     data class ThemeTextPaletteSelected(val themeId: AppThemeId, val value: AppThemeTextPalette) : SettingsIntent
     data class CustomThemeColorUpdated(val role: CustomThemeColorRole, val argb: Int) : SettingsIntent
@@ -255,7 +265,10 @@ class SettingsStore(
     initialState = SettingsState(
         appLanguage = repository.appLanguage.value,
         autoOpenPlayerOnStartup = repository.autoOpenPlayerOnStartup.value,
+        keepScreenOnInPlayer = repository.keepScreenOnInPlayer.value,
         minimizeWindowOnClose = repository.minimizeWindowOnClose.value,
+        playerArtworkStyle = repository.playerArtworkStyle.value,
+        playerToolbar = repository.playerToolbar.value,
         currentDataRootPath = appDataLocationPlatformService.currentDataRootPath,
         pendingDataCleanupRootPath = appDataLocationPlatformService.pendingCleanupRootPath,
         supportsLyricsShareFontImport =
@@ -316,6 +329,11 @@ class SettingsStore(
             }
         }
         scope.launch {
+            repository.showNotificationLyrics.collect { enabled ->
+                updateState { it.copy(showNotificationLyrics = enabled) }
+            }
+        }
+        scope.launch {
             repository.showDesktopLyrics.collect { enabled ->
                 val wasEnabled = state.value.showDesktopLyrics
                 if (enabled && !desktopLyricsPlatformService.hasOverlayPermission()) {
@@ -350,8 +368,18 @@ class SettingsStore(
             }
         }
         scope.launch {
+            repository.volumeNormalization.collect { enabled ->
+                updateState { state -> state.copy(volumeNormalization = enabled) }
+            }
+        }
+        scope.launch {
             repository.autoOpenPlayerOnStartup.collect { enabled ->
                 updateState { state -> state.copy(autoOpenPlayerOnStartup = enabled) }
+            }
+        }
+        scope.launch {
+            repository.keepScreenOnInPlayer.collect { enabled ->
+                updateState { state -> state.copy(keepScreenOnInPlayer = enabled) }
             }
         }
         scope.launch {
@@ -377,6 +405,11 @@ class SettingsStore(
         scope.launch {
             repository.playerArtworkStyle.collect { style ->
                 updateState { state -> state.copy(playerArtworkStyle = style) }
+            }
+        }
+        scope.launch {
+            repository.playerToolbar.collect { toolbar ->
+                updateState { it.copy(playerToolbar = toolbar) }
             }
         }
         scope.launch {
@@ -570,6 +603,10 @@ class SettingsStore(
                 updateState { it.copy(showCompactPlayerLyrics = intent.value) }
             }
 
+            is SettingsIntent.ShowNotificationLyricsChanged -> {
+                repository.setShowNotificationLyrics(intent.value)
+            }
+
             is SettingsIntent.ShowDesktopLyricsChanged -> {
                 setShowDesktopLyrics(intent.value)
             }
@@ -587,9 +624,18 @@ class SettingsStore(
                 updateState { it.copy(autoPlayOnStartup = intent.value) }
             }
 
+            is SettingsIntent.VolumeNormalizationChanged -> {
+                repository.setVolumeNormalization(intent.value)
+                updateState { it.copy(volumeNormalization = intent.value) }
+            }
+
             is SettingsIntent.AutoOpenPlayerOnStartupChanged -> {
                 repository.setAutoOpenPlayerOnStartup(intent.value)
                 updateState { it.copy(autoOpenPlayerOnStartup = intent.value) }
+            }
+
+            is SettingsIntent.KeepScreenOnInPlayerChanged -> {
+                repository.setKeepScreenOnInPlayer(intent.value)
             }
 
             is SettingsIntent.MinimizeWindowOnCloseChanged -> {
@@ -632,6 +678,7 @@ class SettingsStore(
                 repository.setPlayerArtworkStyle(intent.value)
                 updateState { it.copy(playerArtworkStyle = intent.value) }
             }
+            is SettingsIntent.PlayerToolbarChanged -> repository.setPlayerToolbar(intent.value)
 
             is SettingsIntent.ThemeSelected -> {
                 repository.setSelectedTheme(intent.value)

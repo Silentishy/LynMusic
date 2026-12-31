@@ -11,6 +11,8 @@
     <string name="about_app_title">关于应用</string>
     <string name="about_device_title">关于本机</string>
     <string name="common_account">账号</string>
+    <string name="track_play_next">下一首播放</string>
+    <string name="track_play_next_completed">已设为下一首</string>
     <string name="favorites_add_track">标记为喜欢</string>
     <string name="playlist_add_track">加入歌单</string>
     <string name="lyrics_search_ready_hint">修改搜索条件后点击搜索，结果会显示在这里。</string>
@@ -223,7 +225,6 @@
     <string name="playlist_save_action">收藏到歌单</string>
     <string name="source_scan_failed_status">扫描失败</string>
     <string name="source_scan_success_status">扫描正常</string>
-    <string name="about_wechat_follow_hint">扫码关注公众号，获取更新和交流信息。</string>
     <string name="common_search">搜索</string>
     <string name="lyrics_search_fields_title">搜索条件</string>
     <string name="lyrics_search_action">搜索歌词</string>
@@ -292,8 +293,6 @@
     <string name="import_view_failures">查看失败</string>
     <string name="offline_waiting_summary">%1$s · 等待中</string>
     <string name="source_wan_address_summary">广域网: %1$s</string>
-    <string name="about_wechat_account">微信公众号</string>
-    <string name="about_wechat_qr_code">公众号二维码</string>
     <string name="lyrics_word_synced_label">逐字歌词</string>
     <string name="lyrics_workflow_candidates_title">Workflow 歌曲候选</string>
     <string name="library_empty_title">曲库还是空的</string>

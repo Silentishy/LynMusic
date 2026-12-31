@@ -22,7 +22,6 @@ import android.os.Bundle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.focusGroup
@@ -103,12 +102,10 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -289,7 +286,7 @@ private fun TvSettingsScreen(
                 .fillMaxHeight(),
         ) {
             when (selectedSection) {
-                TvSettingsSection.General -> TvLanguageSettingsPane(
+                TvSettingsSection.General -> TvGeneralSettingsPane(
                     state = settingsState,
                     onIntent = onSettingsIntent,
                     initialFocusRequester = contentInitialFocusRequester,
@@ -477,7 +474,7 @@ private fun TvSettingsSectionCard(
 }
 
 @Composable
-private fun TvLanguageSettingsPane(
+private fun TvGeneralSettingsPane(
     state: SettingsState,
     onIntent: (SettingsIntent) -> Unit,
     initialFocusRequester: FocusRequester,
@@ -486,7 +483,7 @@ private fun TvLanguageSettingsPane(
 ) {
     val listState = rememberLazyListState()
     val languages = top.iwesley.lyn.music.core.model.AppLanguage.entries
-    val keys = remember { languages.map { "language:${it.storageValue}" } }
+    val keys = remember { languages.map { "language:${it.storageValue}" } + "volumeNormalization" }
     val chain = rememberTvSettingsFocusChain(
         focusRows = keys.map { listOf(it) },
         initialFocusRequester = initialFocusRequester,
@@ -495,7 +492,12 @@ private fun TvLanguageSettingsPane(
         focusCoordinator = focusCoordinator,
     )
     LazyColumn(state = listState, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        item { TvSettingsPaneHeader(uiString(Res.string.language_title), uiString(Res.string.language_description)) }
+        item {
+            TvSettingsPaneHeader(
+                uiString(Res.string.settings_general_title),
+                uiString(Res.string.tv_general_settings_description),
+            )
+        }
         items(languages.size) { index ->
             val language = languages[index]
             TvSettingsActionButton(
@@ -504,6 +506,22 @@ private fun TvLanguageSettingsPane(
                 focusKey = keys[index],
                 focusChain = chain,
             ) { color -> Text(top.iwesley.lyn.music.appLanguageLabel(language), color = color) }
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TvSettingsSwitchRow(
+                    title = uiString(Res.string.volume_normalization_title),
+                    checked = state.volumeNormalization,
+                    onCheckedChange = { onIntent(SettingsIntent.VolumeNormalizationChanged(it)) },
+                    focusKey = keys.last(),
+                    focusChain = chain,
+                )
+                Text(
+                    text = uiString(Res.string.volume_normalization_hint),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
     }
 }
@@ -1012,7 +1030,7 @@ private fun TvRemoteSourceCreatorDialog(
                             focusChain = focusChain,
                         )
 
-                        ImportSourceType.LOCAL_FOLDER -> Unit
+                        ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> Unit
                     }
                     state.remoteFolderTree?.let { tree ->
                         TvRemoteFolderTree(
@@ -1053,7 +1071,7 @@ private fun TvRemoteSourceCreatorDialog(
                                 ImportSourceType.SUBSONIC -> onIntent(ImportIntent.TestSubsonicSource)
                                 ImportSourceType.EMBY -> onIntent(ImportIntent.TestEmbySource)
                                 ImportSourceType.FN_MUSIC -> onIntent(ImportIntent.TestFnMusicSource)
-                                ImportSourceType.LOCAL_FOLDER -> Unit
+                                ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> Unit
                             }
                         },
                         enabled = !state.isWorking,
@@ -1078,7 +1096,7 @@ private fun TvRemoteSourceCreatorDialog(
                                 ImportSourceType.SUBSONIC -> onIntent(ImportIntent.AddSubsonicSource)
                                 ImportSourceType.EMBY -> onIntent(ImportIntent.AddEmbySource)
                                 ImportSourceType.FN_MUSIC -> onIntent(ImportIntent.AddFnMusicSource)
-                                ImportSourceType.LOCAL_FOLDER -> Unit
+                                ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> Unit
                             }
                         },
                         enabled = !state.isWorking && state.remoteFolderTree?.selected?.isNotEmpty() != false,
@@ -1149,7 +1167,7 @@ internal fun remoteSourceDialogFocusRows(
             buttons,
         )
 
-        ImportSourceType.LOCAL_FOLDER -> emptyList()
+        ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> emptyList()
     }
 }
 
@@ -1966,7 +1984,7 @@ private fun TvRemoteSourceEditorDialog(
                             focusChain = focusChain,
                         )
 
-                        ImportSourceType.LOCAL_FOLDER -> Unit
+                        ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> Unit
                     }
                     if (editor.type == ImportSourceType.SUBSONIC) {
                         TvSettingsSwitchRow(
@@ -2522,26 +2540,6 @@ private fun TvSettingsInfoCard(
     ) {
         Text(title, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold)
         content()
-    }
-}
-
-@Composable
-private fun TvAboutAppQrImage(
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color.White)
-            .padding(2.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Image(
-            painter = painterResource(id = R.drawable.about_app_wechat_qr),
-            contentDescription = uiString(Res.string.about_wechat_qr_code),
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize(),
-        )
     }
 }
 
@@ -3181,7 +3179,7 @@ private enum class TvSettingsSection(
     private val subtitleResource: org.jetbrains.compose.resources.StringResource,
     val icon: ImageVector,
 ) {
-    General(Res.string.settings_general_title, Res.string.language_description, Icons.Rounded.Settings),
+    General(Res.string.settings_general_title, Res.string.tv_general_settings_description, Icons.Rounded.Settings),
     Sources(Res.string.sources_title, Res.string.tv_source_import_title, Icons.Rounded.Folder),
     Storage(Res.string.settings_storage_management_title, Res.string.tv_storage_caches_title, Icons.Rounded.Storage),
     AboutDevice(Res.string.about_device_title, Res.string.tv_device_information_description, Icons.Rounded.Info),
@@ -3204,6 +3202,7 @@ private fun ImportScanOperation.sourceIdOrNull(): String? {
 @Composable
 private fun sourceTypeTitle(type: ImportSourceType): String {
     return when (type) {
+        ImportSourceType.MEDIA_STORE -> uiString(Res.string.media_store_title)
         ImportSourceType.LOCAL_FOLDER -> uiString(Res.string.source_local_folder_label)
         ImportSourceType.SAMBA -> "Samba"
         ImportSourceType.WEBDAV -> "WebDAV"
@@ -3216,7 +3215,7 @@ private fun sourceTypeTitle(type: ImportSourceType): String {
 
 private fun sourceTypeIcon(type: ImportSourceType): ImageVector {
     return when (type) {
-        ImportSourceType.LOCAL_FOLDER -> Icons.Rounded.Folder
+        ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> Icons.Rounded.Folder
         ImportSourceType.SAMBA,
         ImportSourceType.WEBDAV,
         ImportSourceType.NAVIDROME,
@@ -3229,7 +3228,7 @@ private fun sourceTypeIcon(type: ImportSourceType): ImageVector {
 @Composable
 private fun sourceDisplayReference(source: ImportSource): String {
     return when (source.type) {
-        ImportSourceType.LOCAL_FOLDER -> source.rootReference
+        ImportSourceType.LOCAL_FOLDER, ImportSourceType.MEDIA_STORE -> source.rootReference
         ImportSourceType.SAMBA,
         ImportSourceType.WEBDAV,
         -> source.folderSourceEndpointText().displayText()

@@ -89,9 +89,11 @@ fun MobileApp(
         val offlineDownloadState by component.offlineDownloadStore.state.collectAsState()
         val playerState by component.playerStore.state.collectAsState()
         val presentation = rememberPlayerPresentation(component.playerStore, playerState)
-        val details = rememberMusicDetailNavigation(component.musicDetailQueries) {
+        var selectedTab by rememberSaveable { mutableStateOf(defaultSelectedAppTab) }
+        val details = rememberTabDetailNavigation(selectedTab, component.musicDetailQueries) {
             if (component.playerStore.state.value.effectiveSnapshot.currentTrack != null) presentation.expand()
         }
+        val activeDetails by rememberUpdatedState(details)
         // Keep completion feedback queued while a search/share dialog covers the player toast.
         val operationNotice = playerState.operationNotices.firstOrNull().takeIf {
             !presentation.isManualLyricsSearchVisible && !presentation.isLyricsShareVisible
@@ -105,7 +107,10 @@ fun MobileApp(
         SideEffect { onPlayerExpandedChanged(presentation.isExpanded) }
         val settingsState by component.settingsStore.state.collectAsState()
         var visibleStartupWarning by remember(startupWarning) { mutableStateOf(startupWarning) }
-        var selectedTab by rememberSaveable { mutableStateOf(defaultSelectedAppTab) }
+        val onTabSelected: (AppTab) -> Unit = { tab ->
+            if (tab != selectedTab) details.leaveTab() else details.clear()
+            selectedTab = tab
+        }
         val tabSyncGeneration = details.generation
         val onTabChanged: (AppTab) -> Unit = { tab ->
             if (!details.hasDetails && details.generation == tabSyncGeneration) selectedTab = tab
@@ -160,7 +165,7 @@ fun MobileApp(
                 }
             }
         }
-        val onOnlinePlaylistsIntent: (OnlinePlaylistsIntent) -> Unit = remember(component) {
+        val onOnlinePlaylistsIntent: (OnlinePlaylistsIntent) -> Unit = remember(component, details) {
             { intent ->
                 if (intent is OnlinePlaylistsIntent.SelectSource && intent.persist &&
                     intent.sourceId != component.onlinePlaylistsStore.state.value.sourceId && details.playlistRoute != null) {
@@ -254,20 +259,6 @@ fun MobileApp(
             component.playerStore.dispatch(PlayerIntent.CastToDevice(deviceId))
         }
 
-        val onPlayerIntent: (PlayerIntent) -> Unit = remember(component, appCoroutineScope) {
-            { intent ->
-                presentation.onPlaybackIntent(intent)
-                if (intent is PlayerIntent.CastToDevice) {
-                    if (component.castNotificationPermissionRequester.isRequestNeeded()) {
-                        pendingCastNotificationPermissionDeviceId = intent.deviceId
-                    } else {
-                        component.playerStore.dispatch(intent)
-                    }
-                } else {
-                    component.playerStore.dispatch(intent)
-                }
-            }
-        }
         val shellThemeTokens = remember(settingsState.selectedTheme, settingsState.customThemeTokens) {
             resolveAppThemeTokens(
                 themeId = settingsState.selectedTheme,
@@ -285,7 +276,8 @@ fun MobileApp(
             if (details.top.kind == "tags") component.musicTagsStore.ensureStarted()
         }
         val latestAddToPlaylist by rememberUpdatedState<(Track) -> Unit> { openAddToPlaylist(it) }
-        val trackListBindings = remember(component, favoritesState.favoriteTrackIds,
+        val playNextAnchorId = playerState.playNextAnchorId
+        val trackListBindings = remember(component, playNextAnchorId, favoritesState.favoriteTrackIds,
             onlineFavoritesState, importState, details) {
             TrackListActionBindings(
                 favoriteState = { track ->
@@ -301,6 +293,8 @@ fun MobileApp(
                         component.favoritesStore.dispatch(FavoritesIntent.ToggleFavorite(track))
                     }
                 },
+                playNextAnchorId = playNextAnchorId,
+                onPlayNext = { component.playerStore.dispatch(PlayerIntent.PlayNext(it)) },
                 onAddToPlaylist = { latestAddToPlaylist(it) },
                 canEditMusicTags = { canEditTrackMusicTags(it, importState.sources) },
                 onEditMusicTags = { track ->
@@ -330,7 +324,7 @@ fun MobileApp(
                     val restoration = startupAutoOpenGate.restore(
                         requested = settingsState.autoOpenPlayerOnStartup,
                     ) { component.playerStore.restorePlayback() }
-                    if (restoration.autoOpenRequested && restoration.result.hasCurrentPlayback && !details.hasDetails) {
+                    if (restoration.autoOpenRequested && restoration.result.hasCurrentPlayback && !activeDetails.hasDetails) {
                         presentation.expand()
                     }
                 }
@@ -431,6 +425,19 @@ fun MobileApp(
                         maxHeight = maxHeight,
                     )
                     val compact = layoutProfile.isCompactLayout
+                    val keepQueueOpen = layoutProfile.isPhonePortrait
+                    val onPlayerIntent: (PlayerIntent) -> Unit = remember(component, presentation, keepQueueOpen) {
+                        { intent ->
+                            presentation.onPlaybackIntent(intent, keepQueueOpenOnSelection = keepQueueOpen)
+                            if (intent is PlayerIntent.CastToDevice &&
+                                component.castNotificationPermissionRequester.isRequestNeeded()
+                            ) {
+                                pendingCastNotificationPermissionDeviceId = intent.deviceId
+                            } else {
+                                component.playerStore.dispatch(intent)
+                            }
+                        }
+                    }
                     val mobilePortraitMiniPlayer = layoutProfile.isCompactLayout
                     val shellColors = mainShellColors
                     val effectivePlayerSnapshot = playerState.effectiveSnapshot
@@ -444,7 +451,7 @@ fun MobileApp(
                             MobileShell(
                                 phoneNavigation = layoutProfile.usesPortraitLibraryNavigation,
                                 selectedTab = selectedTab,
-                                onTabSelected = { details.clear(); selectedTab = it },
+                                onTabSelected = onTabSelected,
                                 onTabChanged = onTabChanged,
                                 platform = component.platform,
                                 myState = myState,
@@ -489,7 +496,7 @@ fun MobileApp(
                         } else {
                             TabletShell(
                                 selectedTab = selectedTab,
-                                onTabSelected = { details.clear(); selectedTab = it },
+                                onTabSelected = onTabSelected,
                                 onTabChanged = onTabChanged,
                                 platform = component.platform,
                                 myState = myState,
@@ -539,6 +546,7 @@ fun MobileApp(
                                 appDisplayScalePreset = settingsState.appDisplayScalePreset,
                                 showCompactPlayerLyrics = settingsState.showCompactPlayerLyrics,
                                 playerArtworkStyle = settingsState.playerArtworkStyle,
+                                playerToolbar = settingsState.playerToolbar,
                                 showEqualizerEntry = component.platform.capabilities.supportsEqualizer &&
                                     component.equalizerPlatformService.isSupported,
                                 onOpenEqualizer = component.equalizerPlatformService::openEqualizer,
@@ -576,14 +584,16 @@ fun MobileApp(
                                     presentation.collapse()
                                     details.open(target, fromPlayer = true)
                                 },
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier.fillMaxSize().keepScreenOnForPlayer(
+                                    expanded = presentation.isExpanded,
+                                    enabled = settingsState.keepScreenOnInPlayer,
+                                ),
                             )
                         }
-                        QueueDrawer(
+                        PlayerQueue(
                             state = playerState,
-                            compact = compact,
+                            layoutProfile = layoutProfile,
                             onPlayerIntent = onPlayerIntent,
-                            drawerSide = QueueDrawerSide.End,
                             modifier = Modifier.fillMaxSize(),
                         )
                         if (presentation.isManualLyricsSearchVisible) {

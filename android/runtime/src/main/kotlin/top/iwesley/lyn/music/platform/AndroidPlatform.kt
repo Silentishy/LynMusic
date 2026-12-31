@@ -1,10 +1,12 @@
 package top.iwesley.lyn.music.platform
 
+import top.iwesley.lyn.music.core.model.ReplayGainInfo
 import top.iwesley.lyn.music.core.model.redactRemoteSourceUrlForLog
 import top.iwesley.lyn.music.resources.*
 import top.iwesley.lyn.music.core.model.markCurrentRemoteSourceReachable
 import top.iwesley.lyn.music.core.model.effectiveConnectTimeoutMillis
 import top.iwesley.lyn.music.core.model.audioImportFailure
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 
 import top.iwesley.lyn.music.core.model.APP_LANGUAGE_PREFERENCE_KEY
@@ -31,6 +33,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -51,6 +54,13 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioOutput
+import androidx.media3.exoplayer.audio.AudioOutputProvider
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioOutputProvider
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -85,6 +95,8 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import top.iwesley.lyn.music.ANDROID_AUTOMOTIVE_PLATFORM_NAME
+import top.iwesley.lyn.music.ANDROID_PLATFORM_NAME
 import top.iwesley.lyn.music.SharedGraph
 import top.iwesley.lyn.music.SharedRuntimeServices
 import top.iwesley.lyn.music.buildSharedGraph
@@ -95,6 +107,7 @@ import top.iwesley.lyn.music.cast.upnp.android.AndroidUpnpCastGateway
 import top.iwesley.lyn.music.core.model.AndroidDiagnosticLogger
 import top.iwesley.lyn.music.core.model.AppDisplayPreferencesStore
 import top.iwesley.lyn.music.core.model.AutoOpenPlayerOnStartupPreferencesStore
+import top.iwesley.lyn.music.core.model.KeepScreenOnInPlayerPreferencesStore
 import top.iwesley.lyn.music.core.model.AppDisplayScalePreset
 import top.iwesley.lyn.music.core.model.AudioTagGateway
 import top.iwesley.lyn.music.core.model.AudioTagPatch
@@ -105,6 +118,7 @@ import top.iwesley.lyn.music.core.model.DEFAULT_SAMBA_PORT
 import top.iwesley.lyn.music.core.model.DesktopLyricsPosition
 import top.iwesley.lyn.music.core.model.DesktopLyricsPositionPreferencesStore
 import top.iwesley.lyn.music.core.model.DesktopLyricsPreferencesStore
+import top.iwesley.lyn.music.core.model.NotificationLyricsPreferencesStore
 import top.iwesley.lyn.music.core.model.DiagnosticLogger
 import top.iwesley.lyn.music.core.model.EmbyCredential
 import top.iwesley.lyn.music.core.model.EmbySourceDraft
@@ -146,6 +160,9 @@ import top.iwesley.lyn.music.core.model.PlaybackLoadToken
 import top.iwesley.lyn.music.core.model.PlaybackPreferencesStore
 import top.iwesley.lyn.music.core.model.PlayerArtworkStyle
 import top.iwesley.lyn.music.core.model.PlayerArtworkStylePreferencesStore
+import top.iwesley.lyn.music.core.model.PlayerToolbarMode
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferences
+import top.iwesley.lyn.music.core.model.PlayerToolbarPreferencesStore
 import top.iwesley.lyn.music.core.model.PlayerLyricsStyle
 import top.iwesley.lyn.music.core.model.PlayerLyricsStylePreferencesStore
 import top.iwesley.lyn.music.core.model.encodePlayerLyricsStyle
@@ -197,6 +214,7 @@ import top.iwesley.lyn.music.core.model.unsupportedAudioImportFailure
 import top.iwesley.lyn.music.core.model.warn
 import top.iwesley.lyn.music.core.model.withSecureInMemoryCache
 import top.iwesley.lyn.music.data.db.LynMusicDatabase
+import top.iwesley.lyn.music.data.repository.NavidromePlaybackStatsSynchronizer
 import top.iwesley.lyn.music.data.repository.DailyRecommendationDateChangeNotifier
 import top.iwesley.lyn.music.data.repository.DailyRecommendationDateKeyProvider
 import top.iwesley.lyn.music.data.repository.PlayerRuntimeServices
@@ -245,6 +263,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToLong
 
 data class AndroidRuntimeGraph(
     val sharedGraph: SharedGraph,
@@ -287,6 +306,7 @@ data class AndroidRuntimeGraph(
 }
 
 private val processDatabaseProvider = AndroidRuntimeDatabaseProvider()
+private var processNavidromeStats: NavidromePlaybackStatsSynchronizer? = null
 
 /** The database belongs to the app process; individual components must not close it. */
 fun openAndroidRuntimeDatabase(context: Context): LynMusicDatabase =
@@ -346,10 +366,8 @@ private fun createAndroidRuntimeGraph(
     logger: DiagnosticLogger,
 ): AndroidRuntimeGraph {
     GlobalDiagnosticLogger.installStrategy(logger)
-    val secureStore = AndroidCredentialStore(
-        context = context,
-        logger = logger,
-    ).withSecureInMemoryCache()
+    val credentialStore = AndroidCredentialStore(context.applicationContext, logger)
+    val secureStore = credentialStore.withSecureInMemoryCache()
     val appPreferencesStore = AndroidAppPreferencesStore(context)
     val networkConnectionTypeProvider = AndroidNetworkConnectionTypeProvider.get(context)
     val remoteSourceAddressSelector = AndroidRemoteSourceAddressSelector.get(context)
@@ -360,6 +378,7 @@ private fun createAndroidRuntimeGraph(
         name = platformName,
         capabilities = PlatformCapabilities(
             supportsLocalFolderImport = true,
+            supportsMediaStoreImport = platformName == ANDROID_PLATFORM_NAME || platformName == ANDROID_AUTOMOTIVE_PLATFORM_NAME,
             supportsSambaImport = true,
             supportsWebDavImport = true,
             supportsNavidromeImport = true,
@@ -368,6 +387,7 @@ private fun createAndroidRuntimeGraph(
             supportsAppDisplayScaleAdjustment = true,
             supportsAndroidExtensionDecoder = true,
             supportsDesktopLyrics = true,
+            supportsNotificationLyrics = platformName == ANDROID_PLATFORM_NAME || platformName == ANDROID_AUTOMOTIVE_PLATFORM_NAME,
             supportsEqualizer = platformName.supportsAndroidEqualizer(),
             supportsPlaybackBackgroundArtworkBlur = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
             supportsSystemLocalFolderPicker = canResolveOpenDocumentTree(context),
@@ -376,9 +396,10 @@ private fun createAndroidRuntimeGraph(
     val desktopLyricsPlatformService = AndroidDesktopLyricsPlatformService(context)
     val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     return try {
+        val resumedEvents = activityActions.activityResumedEvents
         val dateChangeNotifier = AndroidDailyRecommendationDateChangeNotifier(
             context = context,
-            activityResumedEvents = activityActions.activityResumedEvents,
+            activityResumedEvents = resumedEvents,
             dateKeyProvider = AndroidDailyRecommendationDateKeyProvider,
             scope = sharedScope,
         )
@@ -387,17 +408,33 @@ private fun createAndroidRuntimeGraph(
             database = database,
             runtimeServices = SharedRuntimeServices(
                 importSourceGateway = AndroidImportSourceGateway(context, activityActions, logger, navidromeHttpClient),
+                // Activity recreation must neither cancel nor restart the process-wide sync.
+                navidromeStats = synchronized(processDatabaseProvider) {
+                    processNavidromeStats ?: NavidromePlaybackStatsSynchronizer(
+                        database, credentialStore, navidromeHttpClient, logger, remoteSourceAddressSelector,
+                    ).also { processNavidromeStats = it }
+                },
+                mediaStoreIndex = if (platform.capabilities.supportsMediaStoreImport) {
+                    sharedScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        resumedEvents.collect { AndroidMediaStoreRuntime.onResume() }
+                    }
+                    AndroidMediaStoreRuntime.get(context, database)
+                } else null,
                 secureCredentialStore = secureStore,
                 sambaCachePreferencesStore = appPreferencesStore,
                 themePreferencesStore = appPreferencesStore,
                 appDisplayPreferencesStore = appPreferencesStore,
                 compactPlayerLyricsPreferencesStore = appPreferencesStore,
                 desktopLyricsPreferencesStore = appPreferencesStore,
+                notificationLyricsPreferencesStore = appPreferencesStore,
                 autoPlayOnStartupPreferencesStore = appPreferencesStore,
+                volumeNormalizationPreferencesStore = appPreferencesStore,
                 autoOpenPlayerOnStartupPreferencesStore = appPreferencesStore,
+                keepScreenOnInPlayerPreferencesStore = appPreferencesStore,
                 navidromeAudioQualityPreferencesStore = appPreferencesStore,
                 playbackDecoderPreferencesStore = appPreferencesStore,
                 playerArtworkStylePreferencesStore = appPreferencesStore,
+                playerToolbarPreferencesStore = appPreferencesStore,
                 networkConnectionTypeProvider = networkConnectionTypeProvider,
                 remoteSourceAddressSelector = remoteSourceAddressSelector,
                 librarySourceFilterPreferencesStore = appPreferencesStore,
@@ -693,10 +730,11 @@ internal class AndroidCredentialStore(
 internal class AndroidAppPreferencesStore(
     context: Context,
 ) : AppLanguagePreferencesStore, PlaybackPreferencesStore, SambaCachePreferencesStore, ThemePreferencesStore, AppDisplayPreferencesStore,
-    CompactPlayerLyricsPreferencesStore, DesktopLyricsPreferencesStore, DesktopLyricsPositionPreferencesStore,
+    CompactPlayerLyricsPreferencesStore, DesktopLyricsPreferencesStore, NotificationLyricsPreferencesStore, DesktopLyricsPositionPreferencesStore,
     NavidromeAudioQualityPreferencesStore, LibrarySourceFilterPreferencesStore,
     LyricsShareFontPreferencesStore, PlayerLyricsStylePreferencesStore, PlaybackDecoderPreferencesStore, PlayerArtworkStylePreferencesStore,
-    AndroidEqualizerPreferencesStore, AutoOpenPlayerOnStartupPreferencesStore {
+    PlayerToolbarPreferencesStore,
+    AndroidEqualizerPreferencesStore, AutoOpenPlayerOnStartupPreferencesStore, KeepScreenOnInPlayerPreferencesStore {
     private val preferences: SharedPreferences =
         context.getSharedPreferences("lynmusic.settings", Context.MODE_PRIVATE)
     private val sourceFilterMutex = Mutex()
@@ -720,12 +758,21 @@ internal class AndroidAppPreferencesStore(
     private val mutableShowDesktopLyrics = MutableStateFlow(
         preferences.getBoolean(KEY_SHOW_DESKTOP_LYRICS, false),
     )
+    private val mutableShowNotificationLyrics = MutableStateFlow(
+        preferences.getBoolean(KEY_SHOW_NOTIFICATION_LYRICS, false),
+    )
     private val mutableDesktopLyricsPosition = MutableStateFlow(readDesktopLyricsPosition())
     private val mutableAutoPlayOnStartup = MutableStateFlow(
         preferences.getBoolean(KEY_AUTO_PLAY_ON_STARTUP, false),
     )
+    private val mutableVolumeNormalization = MutableStateFlow(
+        preferences.getBoolean(KEY_VOLUME_NORMALIZATION, false),
+    )
     private val mutableAutoOpenPlayerOnStartup = MutableStateFlow(
         preferences.getBoolean(KEY_AUTO_OPEN_PLAYER_ON_STARTUP, false),
+    )
+    private val mutableKeepScreenOnInPlayer = MutableStateFlow(
+        preferences.getBoolean(KEY_KEEP_SCREEN_ON_IN_PLAYER, false),
     )
     private val mutableUseAndroidExtensionDecoder = MutableStateFlow(
         preferences.getBoolean(
@@ -734,6 +781,7 @@ internal class AndroidAppPreferencesStore(
         ),
     )
     private val mutablePlayerArtworkStyle = MutableStateFlow(readPlayerArtworkStyle())
+    private val mutablePlayerToolbar = MutableStateFlow(readPlayerToolbar())
     private val mutableEqualizerEnabled = MutableStateFlow(
         preferences.getBoolean(KEY_EQUALIZER_ENABLED, false),
     )
@@ -783,6 +831,7 @@ internal class AndroidAppPreferencesStore(
                     mutableUseAndroidExtensionDecoder.value = readUseAndroidExtensionDecoder()
                 }
 
+                KEY_PLAYER_TOOLBAR_MODE, KEY_PLAYER_TOOLBAR_ACTIONS -> mutablePlayerToolbar.value = readPlayerToolbar()
                 KEY_PLAYER_ARTWORK_STYLE -> {
                     mutablePlayerArtworkStyle.value = readPlayerArtworkStyle()
                 }
@@ -803,6 +852,13 @@ internal class AndroidAppPreferencesStore(
 
                 KEY_SHOW_DESKTOP_LYRICS -> {
                     mutableShowDesktopLyrics.value = preferences.getBoolean(KEY_SHOW_DESKTOP_LYRICS, false)
+                }
+
+                KEY_VOLUME_NORMALIZATION -> {
+                    mutableVolumeNormalization.value = preferences.getBoolean(KEY_VOLUME_NORMALIZATION, false)
+                }
+                KEY_SHOW_NOTIFICATION_LYRICS -> {
+                    mutableShowNotificationLyrics.value = preferences.getBoolean(KEY_SHOW_NOTIFICATION_LYRICS, false)
                 }
 
                 KEY_DESKTOP_LYRICS_POSITION_X,
@@ -836,14 +892,19 @@ internal class AndroidAppPreferencesStore(
     override val playbackVolume: StateFlow<Float> = mutablePlaybackVolume.asStateFlow()
     override val showCompactPlayerLyrics: StateFlow<Boolean> = mutableShowCompactPlayerLyrics.asStateFlow()
     override val showDesktopLyrics: StateFlow<Boolean> = mutableShowDesktopLyrics.asStateFlow()
+    override val showNotificationLyrics: StateFlow<Boolean> = mutableShowNotificationLyrics.asStateFlow()
     override val desktopLyricsPosition: StateFlow<DesktopLyricsPosition?> =
         mutableDesktopLyricsPosition.asStateFlow()
     override val autoPlayOnStartup: StateFlow<Boolean> = mutableAutoPlayOnStartup.asStateFlow()
+    override val volumeNormalization: StateFlow<Boolean> = mutableVolumeNormalization.asStateFlow()
     override val autoOpenPlayerOnStartup: StateFlow<Boolean> =
         mutableAutoOpenPlayerOnStartup.asStateFlow()
+    override val keepScreenOnInPlayer: StateFlow<Boolean> =
+        mutableKeepScreenOnInPlayer.asStateFlow()
     override val useAndroidExtensionDecoder: StateFlow<Boolean> =
         mutableUseAndroidExtensionDecoder.asStateFlow()
     override val playerArtworkStyle: StateFlow<PlayerArtworkStyle> = mutablePlayerArtworkStyle.asStateFlow()
+    override val playerToolbar: StateFlow<PlayerToolbarPreferences> = mutablePlayerToolbar.asStateFlow()
     override val equalizerEnabled: StateFlow<Boolean> = mutableEqualizerEnabled.asStateFlow()
     override val equalizerPresetName: StateFlow<String?> = mutableEqualizerPresetName.asStateFlow()
     override val equalizerBandLevels: StateFlow<Map<Int, Int>> = mutableEqualizerBandLevels.asStateFlow()
@@ -885,6 +946,11 @@ internal class AndroidAppPreferencesStore(
         mutableShowDesktopLyrics.value = enabled
     }
 
+    override suspend fun setShowNotificationLyrics(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_SHOW_NOTIFICATION_LYRICS, enabled).apply()
+        mutableShowNotificationLyrics.value = enabled
+    }
+
     override suspend fun setDesktopLyricsPosition(position: DesktopLyricsPosition) {
         val normalized = desktopLyricsPositionOrNull(
             centerXFraction = position.centerXFraction,
@@ -923,14 +989,32 @@ internal class AndroidAppPreferencesStore(
         mutableAutoPlayOnStartup.value = enabled
     }
 
+    override suspend fun setVolumeNormalization(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_VOLUME_NORMALIZATION, enabled).apply()
+        mutableVolumeNormalization.value = enabled
+    }
+
     override suspend fun setAutoOpenPlayerOnStartup(enabled: Boolean) {
         preferences.edit().putBoolean(KEY_AUTO_OPEN_PLAYER_ON_STARTUP, enabled).apply()
         mutableAutoOpenPlayerOnStartup.value = enabled
     }
 
+    override suspend fun setKeepScreenOnInPlayer(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_KEEP_SCREEN_ON_IN_PLAYER, enabled).apply()
+        mutableKeepScreenOnInPlayer.value = enabled
+    }
+
     override suspend fun setUseAndroidExtensionDecoder(enabled: Boolean) {
         preferences.edit().putBoolean(KEY_ANDROID_EXTENSION_DECODER_ENABLED, enabled).apply()
         mutableUseAndroidExtensionDecoder.value = enabled
+    }
+
+    override suspend fun setPlayerToolbar(preferences: PlayerToolbarPreferences) {
+        this.preferences.edit()
+            .putString(KEY_PLAYER_TOOLBAR_MODE, preferences.mode.name)
+            .putString(KEY_PLAYER_TOOLBAR_ACTIONS, preferences.actions.joinToString(",") { it.id })
+            .apply()
+        mutablePlayerToolbar.value = readPlayerToolbar()
     }
 
     override suspend fun setPlayerArtworkStyle(style: PlayerArtworkStyle) {
@@ -1093,6 +1177,14 @@ internal class AndroidAppPreferencesStore(
         return preferences.getBoolean(
             KEY_ANDROID_EXTENSION_DECODER_ENABLED,
             DEFAULT_ANDROID_EXTENSION_DECODER_ENABLED,
+        )
+    }
+
+    private fun readPlayerToolbar(): PlayerToolbarPreferences {
+        val mode = preferences.getString(KEY_PLAYER_TOOLBAR_MODE, null)
+        return PlayerToolbarPreferences(
+            mode = PlayerToolbarMode.entries.firstOrNull { it.name == mode } ?: PlayerToolbarMode.SIMPLE,
+            actions = PlayerToolbarPreferences.parseActions(preferences.getString(KEY_PLAYER_TOOLBAR_ACTIONS, null)),
         )
     }
 
@@ -1406,11 +1498,17 @@ internal class AndroidSameNameLyricsFileGateway(
         val source = database.importSourceDao().getById(track.sourceId)
             ?.takeIf { it.enabled && it.type == ImportSourceType.LOCAL_FOLDER.name }
             ?: return null
-        val root = DocumentFile.fromTreeUri(context, Uri.parse(source.rootReference)) ?: return null
         val lyricsRelativePath = sameNameLyricsRelativePath(track.relativePath) ?: return null
-        val document = findDocumentFile(root, lyricsRelativePath.split('/').filter { it.isNotBlank() })
-            ?.takeIf { it.isFile && it.length() in 1..SAME_NAME_LRC_MAX_BYTES }
-            ?: return null
+        val media = Uri.parse(track.mediaLocator)
+        val document = if (media.authority == EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY && DocumentsContract.isTreeUri(media)) {
+            // A file-path source can contain tracks read through a grant for just one subfolder.
+            val lyricsId = sameNameLyricsRelativePath(selectedDocumentId(media)) ?: return null
+            DocumentFile.fromSingleUri(context, DocumentsContract.buildDocumentUriUsingTree(media, lyricsId))
+        } else {
+            val root = DocumentFile.fromTreeUri(context, Uri.parse(source.rootReference)) ?: return null
+            findDocumentFile(root, lyricsRelativePath.split('/').filter { it.isNotBlank() })
+        }
+        if (document == null || !document.isFile || document.length() !in 1..SAME_NAME_LRC_MAX_BYTES) return null
         val bytes = context.contentResolver.openInputStream(document.uri)?.use(::readSameNameLyricsStream)
             ?: return null
         logger.debug(LOCAL_IMPORT_LOG_TAG) {
@@ -1451,12 +1549,7 @@ class AndroidLocalFolderPicker(
 
     private val picker = activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-            runCatching {
-                activity.contentResolver.takePersistableUriPermission(
-                    uri,
-                    IntentFlags.ReadWriteUriPermission,
-                )
-            }
+            persistTreeUriPermission(activity, uri, logger)
         }
         resumeFolderSelection(
             uri?.let {
@@ -1471,7 +1564,7 @@ class AndroidLocalFolderPicker(
     private val legacyPermissionLauncher = activity.registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
-        val granted = hasDirectLocalFileAccess(activity)
+        val granted = hasDirectLocalFileReadAccess(activity)
         logger.info(LOCAL_IMPORT_LOG_TAG) {
             "legacy-storage-permission-result granted=$granted ${legacyDirectLocalFileAccessGrantSummary(grants)}"
         }
@@ -1484,7 +1577,7 @@ class AndroidLocalFolderPicker(
         ActivityResultContracts.StartActivityForResult(),
     ) {
         if (folderContinuation != null) {
-            if (hasDirectLocalFileAccess(activity)) {
+            if (hasDirectLocalFileReadAccess(activity)) {
                 launchFallbackPicker()
             } else {
                 launchSafPickerOrFallback()
@@ -1510,7 +1603,10 @@ class AndroidLocalFolderPicker(
     }
 
     suspend fun pickLocalFolder(mode: LocalFolderPickerMode): LocalFolderSelection? {
-        return withContext(Dispatchers.Main) {
+        return withContext(Dispatchers.Main.immediate) {
+            if (!isHostActiveForPicker()) {
+                return@withContext null
+            }
             suspendCancellableCoroutine { continuation ->
                 logPickerState(stage = "start mode=${mode.name}")
                 folderContinuation = { selection ->
@@ -1547,20 +1643,23 @@ class AndroidLocalFolderPicker(
         resumeFolderSelection(null)
     }
 
+    private fun isHostActiveForPicker(): Boolean {
+        return !activity.isFinishing &&
+            !activity.isDestroyed &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }
+
     private fun showManageAllFilesAccessPrompt() {
-        val hasReadableUsbRoot = hasReadableAndroidUsbStorageRoot(activity, logger)
-        val builder = AlertDialog.Builder(activity)
+        AlertDialog.Builder(activity)
             .setTitle("需要文件管理权限")
-            .setMessage(
-                if (hasReadableUsbRoot) {
-                    "授予“管理所有文件”后，可以浏览内置存储和 U 盘，并支持本地歌曲标签写回；也可以先仅浏览当前 U 盘。"
-                } else {
-                    "授予“管理所有文件”后，导入的本地歌曲可以直接编辑音乐标签；如果不授权，会回退到 SAF 只读导入。"
-                },
-            )
+            .setMessage("授予“管理所有文件”后，导入的本地歌曲可以直接编辑音乐标签；如果不授权，会回退到 SAF 只读导入。")
             .setPositiveButton("去授权") { _, _ ->
                 logPermissionChoice("grant")
                 manageAllFilesPermissionLauncher.launch(buildManageAllFilesAccessIntent(activity))
+            }
+            .setNegativeButton("使用 SAF") { _, _ ->
+                logPermissionChoice("saf")
+                launchSafPickerOrFallback()
             }
             .setNeutralButton("取消") { _, _ ->
                 logPermissionChoice("cancel")
@@ -1570,18 +1669,7 @@ class AndroidLocalFolderPicker(
                 logPermissionChoice("cancel")
                 resumeFolderSelection(null)
             }
-        if (hasReadableUsbRoot) {
-            builder.setNegativeButton("仅浏览 U 盘") { _, _ ->
-                logPermissionChoice("usb-only")
-                launchFallbackPicker()
-            }
-        } else {
-            builder.setNegativeButton("使用 SAF") { _, _ ->
-                logPermissionChoice("saf")
-                launchSafPickerOrFallback()
-            }
-        }
-        builder.show()
+            .show()
     }
 
     private fun shouldRequestManageAllFilesAccess(): Boolean {
@@ -1634,15 +1722,12 @@ class AndroidLocalFolderPicker(
         val safAvailable = canResolveOpenDocumentTree(activity)
         val hasManageAllFilesAccess = hasManageAllFilesAccess(activity)
         val hasDirectLocalFileAccess = hasDirectLocalFileAccess(activity)
-        val readableUsbRoots = listAndroidStorageRoots(activity, logger).filter { root ->
-            root.isRemovable && root.root.exists() && root.root.isDirectory && root.root.canRead()
-        }
+        val hasDirectLocalFileReadAccess = hasDirectLocalFileReadAccess(activity)
         logger.info(LOCAL_IMPORT_LOG_TAG) {
             "local-folder-picker-state stage=$stage safAvailable=$safAvailable " +
                 "hasManageAllFilesAccess=$hasManageAllFilesAccess " +
                 "hasDirectLocalFileAccess=$hasDirectLocalFileAccess " +
-                "readableUsbRootCount=${readableUsbRoots.size} " +
-                "readableUsbRoots=${readableUsbRoots.joinToString(separator = ";") { it.root.absolutePath }}"
+                "hasDirectLocalFileReadAccess=$hasDirectLocalFileReadAccess"
         }
     }
 
@@ -1671,6 +1756,19 @@ class AndroidLocalFolderPicker(
     }
 }
 
+internal fun <T> List<T>?.orReportReadFailure(
+    relativeDirectory: String,
+    failures: MutableList<ImportScanFailure>,
+    unreadableFolders: MutableList<String>,
+): List<T> {
+    if (this != null) return this
+    val error = UiTextException(uiText(Res.string.folder_picker_folder_unreadable))
+    if (relativeDirectory.isEmpty()) throw error
+    failures += audioImportFailure(relativeDirectory, error)
+    unreadableFolders += relativeDirectory
+    return emptyList()
+}
+
 private class AndroidImportSourceGateway(
     context: Context,
     private val activityActions: AndroidActivityActions,
@@ -1678,6 +1776,9 @@ private class AndroidImportSourceGateway(
     private val navidromeHttpClient: LyricsHttpClient,
 ) : ImportSourceGateway {
     private val context = context.applicationContext
+
+    override suspend fun requestMediaStorePermission(): Boolean =
+        context.hasMediaStoreAccess() || activityActions.requestPermission(mediaStoreReadPermission(Build.VERSION.SDK_INT))
 
     override suspend fun pickLocalFolder(): LocalFolderSelection? {
         return activityActions.pickLocalFolder(LocalFolderPickerMode.Automatic)
@@ -1696,74 +1797,38 @@ private class AndroidImportSourceGateway(
         sourceId: String,
         progressSink: ImportScanProgressSink,
     ): ImportScanReport {
-        val directLocalFileAccess = hasDirectLocalFileAccess(context)
-        resolveAndroidLocalTrackFile(selection.persistentReference)
-            ?.takeIf { it.isDirectory }
-            ?.let { root ->
-                val canScanDirectly = directLocalFileAccess || isWithinReadableAndroidUsbStorageRoot(context, root, logger)
-                if (canScanDirectly) {
-                    val branch = if (directLocalFileAccess) "direct-permission" else "usb-readable-root"
-                    return scanLocalDirectoryWithLogging(
-                        root = root,
-                        sourceId = sourceId,
-                        branch = branch,
-                        progressSink = progressSink,
-                    )
-                }
-                logger.warn(LOCAL_IMPORT_LOG_TAG) {
-                    "direct-path-scan-denied source=$sourceId root=${root.absolutePath} " +
-                        "directLocalFileAccess=$directLocalFileAccess"
-                }
+        val reader = AndroidFolderReader(context)
+        val root = resolveAndroidLocalTrackFile(selection.persistentReference)
+        val reference = root?.absolutePath ?: selection.persistentReference
+        val startedAt = System.currentTimeMillis()
+        logger.info(LOCAL_IMPORT_LOG_TAG) { "local-scan-start source=$sourceId root=$reference" }
+        return runCatching {
+            if (root != null && !reader.canScanLocalDirectory(root)) {
+                throw UiTextException(uiText(Res.string.folder_picker_folder_unreadable))
             }
-        val treeUri = Uri.parse(selection.persistentReference)
-        val resolvedDirectory = resolveTreeUriToDirectory(context, treeUri)
-        logger.info(LOCAL_IMPORT_LOG_TAG) {
-            "resolve-tree-uri source=$sourceId treeUri=$treeUri directLocalFileAccess=${hasDirectLocalFileAccess(context)} " +
-                "resolvedDirectory=${resolvedDirectory?.absolutePath ?: "null"}"
-        }
-        resolvedDirectory
-            ?.takeIf { it.isDirectory }
-            ?.let { root ->
-                return runCatching {
-                    scanLocalDirectoryWithLogging(
-                        root = root,
-                        sourceId = sourceId,
-                        branch = "direct-permission",
-                        progressSink = progressSink,
-                    )
-                }.onFailure { throwable ->
-                    logger.warn(LOCAL_IMPORT_LOG_TAG) {
-                        "direct-scan-fallback root=${root.absolutePath} reason=${throwable.message.orEmpty()}"
-                    }
-                }.mapCatching { report ->
-                    if (report.discoveredAudioFileCount == 0) {
-                        logger.warn(LOCAL_IMPORT_LOG_TAG) {
-                            "direct-scan-empty-fallback root=${root.absolutePath} treeUri=$treeUri"
-                        }
-                        scanLocalTreeWithLogging(
-                            treeUri = treeUri,
-                            sourceId = sourceId,
-                            branch = "saf-tree",
-                            progressSink = progressSink,
-                        )
-                    } else {
-                        report
-                    }
-                }.getOrElse {
-                    scanLocalTreeWithLogging(
-                        treeUri = treeUri,
-                        sourceId = sourceId,
-                        branch = "saf-tree",
-                        progressSink = progressSink,
-                    )
-                }
-        }
-        return scanLocalTreeWithLogging(
-            treeUri = treeUri,
-            sourceId = sourceId,
-            branch = "saf-tree",
-            progressSink = progressSink,
-        )
+            val tracks = mutableListOf<top.iwesley.lyn.music.core.model.ImportedTrackCandidate>()
+            val failures = mutableListOf<ImportScanFailure>()
+            val unreadableFolders = mutableListOf<String>()
+            val discovered = walkLocalDirectory(
+                reader, reference, "", sourceId, tracks, failures, unreadableFolders, progressSink,
+            )
+            ImportScanReport(
+                tracks = tracks,
+                discoveredAudioFileCount = discovered,
+                failures = failures,
+                unreadableFolders = unreadableFolders,
+            )
+        }.onSuccess { report ->
+            logger.info(LOCAL_IMPORT_LOG_TAG) {
+                "local-scan-complete source=$sourceId root=$reference " +
+                    "trackCount=${report.tracks.size} discoveredAudioFileCount=${report.discoveredAudioFileCount} " +
+                    "failureCount=${report.failures.size} elapsedMs=${System.currentTimeMillis() - startedAt}"
+            }
+        }.onFailure { throwable ->
+            logger.error(LOCAL_IMPORT_LOG_TAG, throwable) {
+                "local-scan-failed source=$sourceId root=$reference elapsedMs=${System.currentTimeMillis() - startedAt}"
+            }
+        }.getOrThrow()
     }
 
     override suspend fun testSamba(draft: SambaSourceDraft) {
@@ -2088,213 +2153,60 @@ private class AndroidImportSourceGateway(
         )
     }
 
-    private fun scanLocalTree(
-        treeUri: Uri,
-        sourceId: String,
-        progressSink: ImportScanProgressSink,
-    ): ImportScanReport {
-        val root = DocumentFile.fromTreeUri(context, treeUri) ?: error("Cannot open tree uri: $treeUri")
-        val tracks = mutableListOf<top.iwesley.lyn.music.core.model.ImportedTrackCandidate>()
-        val failures = mutableListOf<ImportScanFailure>()
-        val discoveredAudioFileCount = walkDocumentTree(root, "", sourceId, tracks, failures, progressSink)
-        return ImportScanReport(
-            tracks = tracks,
-            discoveredAudioFileCount = discoveredAudioFileCount,
-            failures = failures,
-        )
-    }
-
-    private fun scanLocalTreeWithLogging(
-        treeUri: Uri,
-        sourceId: String,
-        branch: String,
-        progressSink: ImportScanProgressSink,
-    ): ImportScanReport {
-        val startedAt = System.currentTimeMillis()
-        logger.info(LOCAL_IMPORT_LOG_TAG) {
-            "local-scan-start source=$sourceId branch=$branch treeUri=$treeUri"
-        }
-        return runCatching {
-            scanLocalTree(treeUri, sourceId, progressSink)
-        }.onSuccess { report ->
-            logger.info(LOCAL_IMPORT_LOG_TAG) {
-                "local-scan-complete source=$sourceId branch=$branch treeUri=$treeUri " +
-                    "trackCount=${report.tracks.size} discoveredAudioFileCount=${report.discoveredAudioFileCount} " +
-                    "failureCount=${report.failures.size} elapsedMs=${System.currentTimeMillis() - startedAt}"
-            }
-        }.onFailure { throwable ->
-            logger.error(LOCAL_IMPORT_LOG_TAG, throwable) {
-                "local-scan-failed source=$sourceId branch=$branch treeUri=$treeUri " +
-                    "elapsedMs=${System.currentTimeMillis() - startedAt}"
-            }
-        }.getOrThrow()
-    }
-
-    private fun scanLocalDirectory(
-        root: File,
-        sourceId: String,
-        progressSink: ImportScanProgressSink,
-    ): ImportScanReport {
-        val tracks = mutableListOf<top.iwesley.lyn.music.core.model.ImportedTrackCandidate>()
-        val failures = mutableListOf<ImportScanFailure>()
-        val discoveredAudioFileCount = walkLocalDirectory(root, "", sourceId, tracks, failures, progressSink)
-        return ImportScanReport(
-            tracks = tracks,
-            discoveredAudioFileCount = discoveredAudioFileCount,
-            failures = failures,
-        )
-    }
-
-    private fun scanLocalDirectoryWithLogging(
-        root: File,
-        sourceId: String,
-        branch: String,
-        progressSink: ImportScanProgressSink,
-    ): ImportScanReport {
-        val startedAt = System.currentTimeMillis()
-        logger.info(LOCAL_IMPORT_LOG_TAG) {
-            "local-scan-start source=$sourceId branch=$branch root=${root.absolutePath}"
-        }
-        return runCatching {
-            scanLocalDirectory(root, sourceId, progressSink)
-        }.onSuccess { report ->
-            logger.info(LOCAL_IMPORT_LOG_TAG) {
-                "local-scan-complete source=$sourceId branch=$branch root=${root.absolutePath} " +
-                    "trackCount=${report.tracks.size} discoveredAudioFileCount=${report.discoveredAudioFileCount} " +
-                    "failureCount=${report.failures.size} elapsedMs=${System.currentTimeMillis() - startedAt}"
-            }
-        }.onFailure { throwable ->
-            logger.error(LOCAL_IMPORT_LOG_TAG, throwable) {
-                "local-scan-failed source=$sourceId branch=$branch root=${root.absolutePath} " +
-                    "elapsedMs=${System.currentTimeMillis() - startedAt}"
-            }
-        }.getOrThrow()
-    }
-
-    private fun walkDocumentTree(
-        folder: DocumentFile,
-        relativeDirectory: String,
-        sourceId: String,
-        sink: MutableList<top.iwesley.lyn.music.core.model.ImportedTrackCandidate>,
-        failures: MutableList<ImportScanFailure>,
-        progressSink: ImportScanProgressSink,
-    ): Int {
-        var discoveredAudioFileCount = 0
-        folder.listFiles()
-            .sortedBy { it.name.orEmpty().lowercase() }
-            .forEach { file ->
-                val fileName = file.name ?: return@forEach
-                val nextRelative = listOf(relativeDirectory, fileName).filter { it.isNotBlank() }.joinToString("/")
-                when {
-                    file.isDirectory -> discoveredAudioFileCount += walkDocumentTree(
-                        file,
-                        nextRelative,
-                        sourceId,
-                        sink,
-                        failures,
-                        progressSink,
-                    )
-                    file.isFile -> {
-                        when (classifyAndroidScannedAudioFile(fileName)) {
-                            NonNavidromeAudioScanResult.NOT_AUDIO -> Unit
-                            NonNavidromeAudioScanResult.IMPORT_UNSUPPORTED -> {
-                                discoveredAudioFileCount += 1
-                                failures += unsupportedAudioImportFailure(nextRelative)
-                            }
-
-                            NonNavidromeAudioScanResult.IMPORT_SUPPORTED -> {
-                                discoveredAudioFileCount += 1
-                                runCatching {
-                                    readAndroidCandidate(file, nextRelative)
-                                }.onSuccess { candidate ->
-                                    sink += candidate
-                                    progressSink.onProgress(
-                                        ImportScanProgress(
-                                            sourceId = sourceId,
-                                            phase = ImportScanPhase.Scanning,
-                                            importedTrackCount = sink.size,
-                                        ),
-                                    )
-                                }.onFailure { throwable ->
-                                    failures += audioImportFailure(nextRelative, throwable)
-                                    logger.warn(LOCAL_IMPORT_LOG_TAG) {
-                                        "candidate-failed path=$nextRelative reason=${throwable.message.orEmpty()}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        return discoveredAudioFileCount
-    }
-
-    private fun readAndroidCandidate(
-        file: DocumentFile,
-        relativePath: String,
-    ): top.iwesley.lyn.music.core.model.ImportedTrackCandidate {
-        return AndroidAudioTagReader.readCandidate(
-            context = context,
-            uri = file.uri,
-            displayName = file.name,
-            relativePath = relativePath,
-            artworkDirectory = File(context.cacheDir, "artwork"),
-            logger = logger,
-            sizeBytes = file.length(),
-            modifiedAt = file.lastModified(),
-        )
-    }
-
     private fun walkLocalDirectory(
-        folder: File,
+        reader: AndroidFolderReader,
+        reference: String,
         relativeDirectory: String,
         sourceId: String,
         sink: MutableList<top.iwesley.lyn.music.core.model.ImportedTrackCandidate>,
         failures: MutableList<ImportScanFailure>,
+        unreadableFolders: MutableList<String>,
         progressSink: ImportScanProgressSink,
     ): Int {
         var discoveredAudioFileCount = 0
-        folder.listFiles()
-            ?.sortedBy { it.name.lowercase() }
-            .orEmpty()
+        reader.children(reference)
+            .orReportReadFailure(relativeDirectory, failures, unreadableFolders)
+            .sortedBy { it.name.lowercase() }
             .forEach { file ->
-                val nextRelative = listOf(relativeDirectory, file.name).filter { it.isNotBlank() }.joinToString("/")
-                when {
-                    file.isDirectory -> discoveredAudioFileCount += walkLocalDirectory(
-                        file,
+                val fileName = file.name
+                val nextRelative = listOf(relativeDirectory, fileName).filter { it.isNotBlank() }.joinToString("/")
+                if (file.isDirectory) {
+                    discoveredAudioFileCount += walkLocalDirectory(
+                        reader,
+                        file.reference,
                         nextRelative,
                         sourceId,
                         sink,
                         failures,
+                        unreadableFolders,
                         progressSink,
                     )
-                    file.isFile -> {
-                        when (classifyAndroidScannedAudioFile(file.name)) {
-                            NonNavidromeAudioScanResult.NOT_AUDIO -> Unit
-                            NonNavidromeAudioScanResult.IMPORT_UNSUPPORTED -> {
-                                discoveredAudioFileCount += 1
-                                failures += unsupportedAudioImportFailure(nextRelative)
-                            }
+                    return@forEach
+                }
+                when (classifyAndroidScannedAudioFile(fileName)) {
+                    NonNavidromeAudioScanResult.NOT_AUDIO -> Unit
+                    NonNavidromeAudioScanResult.IMPORT_UNSUPPORTED -> {
+                        discoveredAudioFileCount += 1
+                        failures += unsupportedAudioImportFailure(nextRelative)
+                    }
 
-                            NonNavidromeAudioScanResult.IMPORT_SUPPORTED -> {
-                                discoveredAudioFileCount += 1
-                                runCatching {
-                                    readAndroidCandidate(file, nextRelative)
-                                }.onSuccess { candidate ->
-                                    sink += candidate
-                                    progressSink.onProgress(
-                                        ImportScanProgress(
-                                            sourceId = sourceId,
-                                            phase = ImportScanPhase.Scanning,
-                                            importedTrackCount = sink.size,
-                                        ),
-                                    )
-                                }.onFailure { throwable ->
-                                    failures += audioImportFailure(nextRelative, throwable)
-                                    logger.warn(LOCAL_IMPORT_LOG_TAG) {
-                                        "candidate-failed path=$nextRelative reason=${throwable.message.orEmpty()}"
-                                    }
-                                }
+                    NonNavidromeAudioScanResult.IMPORT_SUPPORTED -> {
+                        discoveredAudioFileCount += 1
+                        runCatching {
+                            readAndroidCandidate(reader.trackUri(file.reference), file, nextRelative)
+                        }.onSuccess { candidate ->
+                            sink += candidate
+                            progressSink.onProgress(
+                                ImportScanProgress(
+                                    sourceId = sourceId,
+                                    phase = ImportScanPhase.Scanning,
+                                    importedTrackCount = sink.size,
+                                ),
+                            )
+                        }.onFailure { throwable ->
+                            failures += audioImportFailure(nextRelative, throwable)
+                            logger.warn(LOCAL_IMPORT_LOG_TAG) {
+                                "candidate-failed path=$nextRelative reason=${throwable.message.orEmpty()}"
                             }
                         }
                     }
@@ -2304,18 +2216,19 @@ private class AndroidImportSourceGateway(
     }
 
     private fun readAndroidCandidate(
-        file: File,
+        uri: Uri,
+        file: AndroidFolderEntry,
         relativePath: String,
     ): top.iwesley.lyn.music.core.model.ImportedTrackCandidate {
         return AndroidAudioTagReader.readCandidate(
             context = context,
-            uri = Uri.fromFile(file),
+            uri = uri,
             displayName = file.name,
             relativePath = relativePath,
             artworkDirectory = File(context.cacheDir, "artwork"),
             logger = logger,
-            sizeBytes = file.length(),
-            modifiedAt = file.lastModified(),
+            sizeBytes = file.size,
+            modifiedAt = file.modifiedAt,
         )
     }
 
@@ -2455,6 +2368,7 @@ private class AndroidImportSourceGateway(
                 durationMs = metadata.durationMs?.coerceAtLeast(0L) ?: 0L,
                 trackNumber = metadata.trackNumber,
                 discNumber = metadata.discNumber,
+                replayGain = metadata.replayGain,
                 mediaLocator = buildSambaLocator(sourceId, relativePath),
                 relativePath = relativePath,
                 artworkLocator = metadata.artworkBytes?.takeIf { it.isNotEmpty() }?.let { bytes ->
@@ -2639,6 +2553,8 @@ internal class AndroidPlaybackGateway(
     private val fnMusicHttpClient: LyricsHttpClient? = null,
     private val navidromeHttpClient: LyricsHttpClient? = null,
 ) : PlaybackGateway {
+    @Volatile private var trackReplayGain: ReplayGainInfo? = null
+    private val startupWarmup = AndroidStartupWarmup(equalizerPreferencesStore.equalizerEnabled)
     private var activeAndroidExtensionDecoderEnabled =
         playbackDecoderPreferencesStore.useAndroidExtensionDecoder.value
     private var player = createPlayer(activeAndroidExtensionDecoderEnabled)
@@ -2710,11 +2626,7 @@ internal class AndroidPlaybackGateway(
         override fun run() {
             if (released) return
             publishPlayerState()
-            if (shouldKeepTickerRunning()) {
-                playerHandler.postDelayed(this, 500L)
-            } else {
-                progressTickerRunning = false
-            }
+            scheduleNextProgressTick()
         }
     }
 
@@ -2816,10 +2728,27 @@ internal class AndroidPlaybackGateway(
         override fun onEvents(player: Player, events: Player.Events) {
             navidromeSession?.reconcile()
             publishPlayerState()
+            if (progressTickerRunning && events.contains(Player.EVENT_PLAYBACK_PARAMETERS_CHANGED)) {
+                playerHandler.removeCallbacks(progressTicker)
+                scheduleNextProgressTick()
+            }
         }
     }
 
     private val analyticsListener = object : AnalyticsListener {
+        override fun onAudioTrackInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            audioTrackConfig: AudioSink.AudioTrackConfig,
+        ) {
+            logger.info(PLAYBACK_LOG_TAG) {
+                "audio-track-initialized sampleRate=${audioTrackConfig.sampleRate} encoding=${audioTrackConfig.encoding}"
+            }
+        }
+
+        override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+            startupWarmup.onAudioPositionAdvancing()
+        }
+
         override fun onAudioDecoderInitialized(
             eventTime: AnalyticsListener.EventTime,
             decoderName: String,
@@ -3075,6 +3004,8 @@ internal class AndroidPlaybackGateway(
                     }
                     return@onPlayerThread
                 }
+                if (startupWarmup.pending) equalizerController.ensureSessionBeforePlayback()
+                trackReplayGain = track.replayGain
                 player.playWhenReady = playWhenReady
                 logger.info(PLAYBACK_LOG_TAG) {
                     "load-player-set-play-when-ready request=${loadToken.requestId} track=${track.id} ${playerDebugSummary()}"
@@ -3230,6 +3161,7 @@ internal class AndroidPlaybackGateway(
             val previousHandler = playerHandler
             val previousPlayer = player
             val volume = previousPlayer.volume
+            val playbackSpeed = previousPlayer.playbackParameters.speed
             navidromeCapabilityJob?.cancel()
             navidromeSession?.close()
             navidromeSession = null
@@ -3237,12 +3169,14 @@ internal class AndroidPlaybackGateway(
             previousHandler.removeCallbacks(progressTicker)
             progressTickerRunning = false
             previousPlayer.removeListener(playerListener)
+            previousPlayer.removeAnalyticsListener(analyticsListener)
             runCatching { previousPlayer.stop() }
             previousPlayer.release()
 
             activeAndroidExtensionDecoderEnabled = nextAndroidExtensionDecoderEnabled
             player = createPlayer(nextAndroidExtensionDecoderEnabled).also { nextPlayer ->
                 nextPlayer.volume = volume
+                nextPlayer.setPlaybackSpeed(playbackSpeed)
                 nextPlayer.addListener(playerListener)
                 nextPlayer.addAnalyticsListener(analyticsListener)
             }
@@ -3294,6 +3228,15 @@ internal class AndroidPlaybackGateway(
         }
     }
 
+    override suspend fun setPlaybackSpeed(speed: Float) {
+        onPlayerThread {
+            if (player.isCommandAvailable(Player.COMMAND_SET_SPEED_AND_PITCH)) {
+                player.setPlaybackSpeed(speed)
+                publishPlayerState()
+            }
+        }
+    }
+
     override suspend fun release() {
         released = true
         navidromeCapabilityJob?.cancel()
@@ -3306,6 +3249,7 @@ internal class AndroidPlaybackGateway(
             navidromeSession?.close()
             navidromeSession = null
             mutableNavidromeAwaitingPosition.value = false
+            player.removeAnalyticsListener(analyticsListener)
             player.release()
             currentFnMusicTarget?.stream?.close()
             currentFnMusicTarget = null
@@ -3463,6 +3407,7 @@ internal class AndroidPlaybackGateway(
                 durationMs = if (duration > 0) duration else it.durationMs,
                 canSeek = navidrome?.canSeek ?: player.isCurrentMediaItemSeekable,
                 volume = player.volume,
+                playbackSpeed = player.playbackParameters.speed,
             )
         }
     }
@@ -3471,6 +3416,16 @@ internal class AndroidPlaybackGateway(
         if (progressTickerRunning || released) return
         progressTickerRunning = true
         playerHandler.post(progressTicker)
+    }
+
+    private fun scheduleNextProgressTick() {
+        if (released || !shouldKeepTickerRunning()) {
+            progressTickerRunning = false
+            return
+        }
+        // Keep lyric line updates roughly 500 ms apart in song time at faster speeds.
+        val speed = player.playbackParameters.speed.coerceAtLeast(1f)
+        playerHandler.postDelayed(progressTicker, (500f / speed).roundToLong())
     }
 
     private fun shouldKeepTickerRunning(): Boolean {
@@ -3491,36 +3446,51 @@ internal class AndroidPlaybackGateway(
                 DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true),
             ),
         )
-        return if (useAndroidExtensionDecoder) {
-            ExoPlayer.Builder(
-                context,
-                DefaultRenderersFactory(context).setExtensionRendererMode(
-                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER,
-                ),
-            ).setMediaSourceFactory(mediaSourceFactory).build()
-            //如果引入LibflacAudioRenderer需要使用下面的方式，因为它会在 extractor 阶段就用 libFLAC 解码，输出的 sampleMimeType 直接是 audio/raw。
-            //webdav 和 samba 也要改 ，这里对他们不生效，他们自定义了 media source
-//            val mediaSourceFactory = DefaultMediaSourceFactory(
-//                context,
-//                FfmpegFlacExtractorsFactory(),
-//            )
-//            ExoPlayer.Builder(
-//                context,
-//                LynAudioRenderersFactory(
-//                    context = context,
-//                    preferFfmpeg = true,
-//                ),
-//                mediaSourceFactory,
-//            ).build()
-        } else {
-            //ExoPlayer.Builder(context).build()
-            ExoPlayer.Builder(
-                context,
-                DefaultRenderersFactory(context).setExtensionRendererMode(
-                    DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON,
-                ),
-            ).setMediaSourceFactory(mediaSourceFactory).build()
+        lateinit var owner: ExoPlayer
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParams: Boolean,
+            ): AudioSink {
+                val provider = AudioTrackAudioOutputProvider.Builder(context).build()
+                val outputs = object : ForwardingAudioOutputProvider(provider) {
+                    override fun getAudioOutput(config: AudioOutputProvider.OutputConfig): AudioOutput {
+                        val output = super.getAudioOutput(config)
+                        // Analytics reports the format but not the session of this particular output.
+                        equalizerController.onAudioTrackInitialized(owner, output.audioSessionId)
+                        return output
+                    }
+                }
+                val gain = AndroidReplayGainProcessor(playbackPreferencesStore.volumeNormalization)
+                val sink = DefaultAudioSink.Builder(context)
+                    .setAudioOutputProvider(outputs)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
+                    .setAudioProcessorChain(
+                        AndroidStartupAudioProcessorChain(
+                            AndroidAudioWarmupProcessor { startupWarmup.pending },
+                            gain,
+                        ),
+                    )
+                    .build()
+                // DefaultAudioSink only exposes capabilities for an unwrapped AudioTrack provider.
+                return object : ForwardingAudioSink(sink) {
+                    override fun getAudioCapabilities() = provider.audioCapabilities
+
+                    override fun configure(audioSinkConfig: AudioSink.AudioSinkConfig) {
+                        gain.setSource(audioSinkConfig.format.metadata, trackReplayGain)
+                        super.configure(audioSinkConfig)
+                    }
+                }
+            }
         }
+        renderersFactory.setExtensionRendererMode(
+            if (useAndroidExtensionDecoder) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+            else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON,
+        )
+        owner = ExoPlayer.Builder(context, renderersFactory).setMediaSourceFactory(mediaSourceFactory).build()
+        return owner
     }
 }
 
@@ -3546,11 +3516,6 @@ private fun Format.toPlaybackAudioFormat(): PlaybackAudioFormat? {
         samplingRateHz = samplingRateHz,
         channelCount = channelCount,
     )
-}
-
-private object IntentFlags {
-    const val ReadWriteUriPermission =
-        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 }
 
 private const val LOCAL_IMPORT_LOG_TAG = "LocalImport"
@@ -3698,13 +3663,18 @@ private const val KEY_USE_SAMBA_CACHE = "use_samba_cache"
 private const val KEY_PLAYBACK_VOLUME = "playback_volume"
 private const val KEY_SHOW_COMPACT_PLAYER_LYRICS = "show_compact_player_lyrics"
 private const val KEY_SHOW_DESKTOP_LYRICS = "show_desktop_lyrics"
+private const val KEY_SHOW_NOTIFICATION_LYRICS = "show_notification_lyrics"
 private const val KEY_DESKTOP_LYRICS_POSITION_X = "desktop_lyrics_position_x"
 private const val KEY_DESKTOP_LYRICS_POSITION_Y = "desktop_lyrics_position_y"
 private const val KEY_DESKTOP_LYRICS_POSITION_DISPLAY_ID = "desktop_lyrics_position_display_id"
 private const val KEY_AUTO_PLAY_ON_STARTUP = "auto_play_on_startup"
+private const val KEY_VOLUME_NORMALIZATION = "volume_normalization"
 private const val KEY_AUTO_OPEN_PLAYER_ON_STARTUP = "auto_open_player_on_startup"
+private const val KEY_KEEP_SCREEN_ON_IN_PLAYER = "keep_screen_on_in_player"
 private const val KEY_ANDROID_EXTENSION_DECODER_ENABLED = "android_extension_decoder_enabled"
 private const val KEY_PLAYER_ARTWORK_STYLE = "player_artwork_style"
+private const val KEY_PLAYER_TOOLBAR_MODE = "player_toolbar_mode"
+private const val KEY_PLAYER_TOOLBAR_ACTIONS = "player_toolbar_actions"
 private const val KEY_APP_DISPLAY_SCALE_PRESET = "app_display_scale_preset"
 private const val KEY_NAVIDROME_WIFI_AUDIO_QUALITY = "navidrome_wifi_audio_quality"
 private const val KEY_NAVIDROME_MOBILE_AUDIO_QUALITY = "navidrome_mobile_audio_quality"

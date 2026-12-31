@@ -79,6 +79,7 @@ import top.iwesley.lyn.music.automotive.ui.PlayerArtworkDisplay
 import top.iwesley.lyn.music.LyricsStyleButton
 import top.iwesley.lyn.music.automotive.ui.PlayerLyricsPane
 import top.iwesley.lyn.music.core.model.AppDisplayScalePreset
+import top.iwesley.lyn.music.core.model.DEFAULT_PLAYER_ARTWORK_STYLE
 import top.iwesley.lyn.music.core.model.PlaybackSnapshot
 import top.iwesley.lyn.music.core.model.PlayerArtworkStyle
 import top.iwesley.lyn.music.core.model.Track
@@ -204,6 +205,15 @@ private fun AutomotivePlaybackPane(
             appDisplayScalePreset = appDisplayScalePreset,
         )
         val pureModePresentation = resolveAutomotivePureModePresentation(isPureMode)
+        val exitPureModeModifier = if (isPureMode) {
+            Modifier.clickable(
+                interactionSource = null,
+                indication = null,
+                onClickLabel = uiString(Res.string.common_back),
+            ) { onPureModeChanged(false) }
+        } else {
+            Modifier
+        }
         val topControlButtonSize = resolveAutomotiveTopControlButtonSize(maxWidth)
         val topControlIconScale = topControlButtonSize / AutomotiveTopControlsSlotHeight
         Column(
@@ -213,7 +223,8 @@ private fun AutomotivePlaybackPane(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(AutomotiveTopControlsSlotHeight),
+                    .height(AutomotiveTopControlsSlotHeight)
+                    .then(exitPureModeModifier),
             ) {
                 if (pureModePresentation.showTopControls) {
                     Row(
@@ -273,7 +284,8 @@ private fun AutomotivePlaybackPane(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(controlsLayout.playButtonSize),
+                    .height(controlsLayout.playButtonSize)
+                    .then(exitPureModeModifier),
                 contentAlignment = Alignment.Center,
             ) {
                 if (pureModePresentation.showPlaybackControls) {
@@ -481,7 +493,7 @@ internal data class AutomotiveArtworkDisplaySpec(
 
 internal fun resolveAutomotiveArtworkDisplaySpec(
     artworkSize: Dp,
-    playerArtworkStyle: PlayerArtworkStyle = PlayerArtworkStyle.VINYL,
+    playerArtworkStyle: PlayerArtworkStyle = DEFAULT_PLAYER_ARTWORK_STYLE,
 ): AutomotiveArtworkDisplaySpec {
     return AutomotiveArtworkDisplaySpec(
         style = playerArtworkStyle,

@@ -78,6 +78,7 @@ import top.iwesley.lyn.music.core.mvi.BaseStore
 import top.iwesley.lyn.music.data.repository.LyricsRepository
 import top.iwesley.lyn.music.data.repository.PlaybackHydrationResult
 import top.iwesley.lyn.music.data.repository.PlaybackRepository
+import top.iwesley.lyn.music.data.repository.indexOfQueueOccurrence
 
 const val MIN_SLEEP_TIMER_MINUTES = 1
 const val MAX_SLEEP_TIMER_MINUTES = 999
@@ -85,6 +86,9 @@ const val SLEEP_TIMER_TICK_MS = 1_000L
 private val PLAYBACK_UNSEEKABLE_MESSAGE: UiText get() = uiText(Res.string.player_transcoding_seek_unavailable)
 
 val SLEEP_TIMER_PRESET_MINUTES = listOf(10, 15, 20, 30, 45, 60)
+
+val CastSessionState.canChangePlaybackSpeed: Boolean
+    get() = !isConnecting && !isCasting
 
 data class SleepTimerState(
     val durationMinutes: Int? = null,
@@ -132,6 +136,7 @@ data class PlayerState(
     // Kept across share sessions so late persistence/results cannot reclaim a newer user choice.
     val lyricsShareFontChoiceRevision: Long = 0L,
     val selectedLyricsShareFontDisplayName: String? = null,
+    val selectedLyricsShareFontFilePath: String? = null,
     val isLyricsShareFontsLoading: Boolean = false,
     val lyricsShareFontsRequestId: Long? = null,
     val lyricsShareFontsError: UiText? = null,
@@ -141,6 +146,7 @@ data class PlayerState(
     val sharePreviewModel: LyricsShareCardModel? = null,
     val sharePreviewSelection: Set<Int> = emptySet(),
     val sharePreviewError: UiText? = null,
+    val sharePreviewOverflow: UiText? = null,
     val isShareRendering: Boolean = false,
     val lyricsSharePreviewRequestId: Long? = null,
     // Retained after completion/clearing so an older submission cannot reclaim preview state.
@@ -165,6 +171,13 @@ data class PlayerState(
         get() = sharePreviewBytes != null && sharePreviewModel != null &&
             sharePreviewModel == lyricsShareModel() &&
             sharePreviewSelection == selectedLyricsLineIndices
+
+    val playNextAnchorId: String?
+        get() = if (snapshot.isHydratingPlayback || castState.status == CastSessionStatus.Connecting) {
+            null
+        } else {
+            effectiveSnapshot.currentTrack?.id
+        }
 
     val effectiveSnapshot: PlaybackSnapshot
         get() {
@@ -199,6 +212,7 @@ data class PlayerState(
                         snapshot.isPlaying
                     },
                 positionMs = remotePositionMs,
+                playbackSpeed = 1f,
                 durationMs = remoteDurationMs,
                 canSeek = playback?.canSeek ?: snapshot.canSeek,
                 metadataTitle = if (effectiveIndex == snapshot.currentIndex) snapshot.metadataTitle else null,
@@ -221,6 +235,7 @@ data class PlayerState(
 
 sealed interface PlayerIntent {
     data class PlayTracks(val tracks: List<Track>, val startIndex: Int) : PlayerIntent
+    data class PlayNext(val track: Track) : PlayerIntent
     data class PlayTransientTracks(val tracks: List<Track>, val startIndex: Int) : PlayerIntent
     data class PlayQueueIndex(val index: Int) : PlayerIntent
     data object TogglePlayPause : PlayerIntent
@@ -228,6 +243,7 @@ sealed interface PlayerIntent {
     data object SkipPrevious : PlayerIntent
     data class SeekTo(val positionMs: Long) : PlayerIntent
     data class SetVolume(val value: Float) : PlayerIntent
+    data class SetPlaybackSpeed(val speed: Float) : PlayerIntent
     data object CycleMode : PlayerIntent
     data class StartSleepTimer(val minutes: Int) : PlayerIntent
     data object CancelSleepTimer : PlayerIntent
@@ -514,6 +530,7 @@ class PlayerStore(
             is PlayerIntent.LyricsFontFailed -> lyricsSettings.fontFailed(intent.fontKey)
             PlayerIntent.LyricsSettingsHandled, is PlayerIntent.LyricsStyleChanged, is PlayerIntent.LyricsOffsetChanged -> Unit
             is PlayerIntent.PlayTracks -> playTracks(intent.tracks, intent.startIndex)
+            is PlayerIntent.PlayNext -> playNext(intent.track)
             is PlayerIntent.PlayTransientTracks -> playTransientTracks(intent.tracks, intent.startIndex)
             is PlayerIntent.PlayQueueIndex -> playQueueIndex(intent.index)
             PlayerIntent.TogglePlayPause -> togglePlayPause()
@@ -521,6 +538,9 @@ class PlayerStore(
             PlayerIntent.SkipPrevious -> skipPrevious()
             is PlayerIntent.SeekTo -> seekTo(intent.positionMs)
             is PlayerIntent.SetVolume -> playbackRepository.setVolume(intent.value)
+            is PlayerIntent.SetPlaybackSpeed -> if (castGateway.state.value.canChangePlaybackSpeed) {
+                playbackRepository.setPlaybackSpeed(intent.speed)
+            }
             PlayerIntent.CycleMode -> playbackRepository.cycleMode()
             is PlayerIntent.StartSleepTimer -> startSleepTimer(intent.minutes)
             PlayerIntent.CancelSleepTimer -> cancelSleepTimer()
@@ -588,8 +608,23 @@ class PlayerStore(
         }
         playbackRepository.pause()
         val preparedSnapshot = playbackRepository.prepareExternalPlaybackQueue(tracks, startIndex) ?: return
-        applyPlaybackSnapshot(preparedSnapshot)
+        applyPlaybackSnapshot(preparedSnapshot, newCastQueue = true)
         castQueueIndex(preparedSnapshot.currentIndex, pauseLocalAfterCast = false)
+    }
+
+    private suspend fun playNext(track: Track) {
+        val current = state.value
+        val anchorId = current.playNextAnchorId ?: return
+        if (track.id == anchorId || castGateway.state.value.status != current.castState.status) return
+        val accepted = playbackRepository.playNext(
+            track = track,
+            afterIndex = current.effectiveSnapshot.currentIndex,
+            afterTrackId = anchorId,
+            requireLocalCurrent = current.castState.status != CastSessionStatus.Casting,
+        )
+        if (!accepted) return
+        val noticeId = operationSequence.updateAndGet { it + 1 }
+        updateState { it.withOperationNotice(noticeId, track, uiText(Res.string.track_play_next_completed)) }
     }
 
     private suspend fun playTransientTracks(tracks: List<Track>, startIndex: Int) {
@@ -606,7 +641,7 @@ class PlayerStore(
         emitEffect(PlayerEffect.TransientPlaybackStarted)
     }
 
-    private fun applyPlaybackSnapshot(snapshot: PlaybackSnapshot) {
+    private fun applyPlaybackSnapshot(snapshot: PlaybackSnapshot, newCastQueue: Boolean = false) {
         val previousTrackId = state.value.snapshot.currentTrack?.id
         val trackChanged = previousTrackId != snapshot.currentTrack?.id
         val errorText = snapshot.playbackErrorText()
@@ -620,8 +655,15 @@ class PlayerStore(
             lyricsShare.close()
         }
         updateState { current ->
+            val castIndex = current.castQueueIndex
+            val updatedCastIndex = when {
+                newCastQueue -> snapshot.currentIndex
+                castIndex == null || current.snapshot.queue === snapshot.queue -> castIndex
+                else -> snapshot.queue.indexOfQueueOccurrence(current.snapshot.queue, castIndex).takeIf { it >= 0 }
+            }
             current.copy(
                 snapshot = snapshot,
+                castQueueIndex = updatedCastIndex,
                 isLyricsLoading = if (trackChanged || snapshot.currentTrack == null) false else current.isLyricsLoading,
                 hasLyricsLookupCompleted = if (trackChanged || snapshot.currentTrack == null) {
                     false
@@ -891,15 +933,20 @@ class PlayerStore(
             }
             return
         }
+        // Resolving a proxy can suspend while PlayNext moves the target in the queue.
+        var targetFound = false
+        updateState { current ->
+            val targetIndex = current.snapshot.queue.indexOfQueueOccurrence(snapshot.queue, index)
+            targetFound = targetIndex >= 0
+            if (targetFound) current.copy(castQueueIndex = targetIndex, castMessage = null) else current
+        }
+        if (!targetFound) {
+            runCatching { resolved.proxySession?.close() }
+            return
+        }
         closeCurrentCastProxySession()
         currentCastProxySession = resolved.proxySession
         lastAutoAdvancedEndedTrackId = null
-        updateState {
-            it.copy(
-                castQueueIndex = index,
-                castMessage = null,
-            )
-        }
         syncAutomaticLyricsForEffectiveSnapshot()
         castGateway.cast(deviceId = deviceId, request = resolved.request)
         if (castGateway.state.value.status == CastSessionStatus.Casting && !autoTriggered && pauseLocalAfterCast) {

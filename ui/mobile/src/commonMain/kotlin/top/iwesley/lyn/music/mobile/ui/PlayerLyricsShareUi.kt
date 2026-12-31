@@ -10,6 +10,7 @@ import top.iwesley.lyn.music.core.model.uiText
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -77,17 +78,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import top.iwesley.lyn.music.core.model.DEFAULT_LYRICS_SHARE_ARTWORK_BACKGROUND_SPEC
 import top.iwesley.lyn.music.core.model.DEFAULT_LYRICS_SHARE_FONT_KEY
 import top.iwesley.lyn.music.core.model.androidLyricsShareBuiltInFontNameText
 import top.iwesley.lyn.music.core.model.LyricsSearchCandidate
@@ -96,15 +100,18 @@ import top.iwesley.lyn.music.core.model.LyricsShareCardModel
 import top.iwesley.lyn.music.core.model.LyricsShareCardSpec
 import top.iwesley.lyn.music.core.model.LyricsShareFontOption
 import top.iwesley.lyn.music.core.model.LyricsShareTemplate
-import top.iwesley.lyn.music.core.model.PlaybackArtworkBackgroundPalette
 import top.iwesley.lyn.music.core.model.buildLyricsShareTitleArtistLine
 import top.iwesley.lyn.music.core.model.parseLyricsShareImportedFontHash
 import top.iwesley.lyn.music.core.model.trackArtworkCacheKey
 import top.iwesley.lyn.music.feature.player.PlayerIntent
 import top.iwesley.lyn.music.feature.player.PlayerState
 import top.iwesley.lyn.music.mobile.ui.platform.PlatformBackHandler
-import top.iwesley.lyn.music.platform.lyricsSharePreviewFontFamily
-import top.iwesley.lyn.music.platform.rememberPlatformArtworkBitmap
+import top.iwesley.lyn.music.platform.PreparedPlaybackBackgroundState
+import top.iwesley.lyn.music.platform.drawPlaybackBackgroundDither
+import top.iwesley.lyn.music.platform.drawPreparedPlaybackBackgroundWithFallback
+import top.iwesley.lyn.music.platform.ProvideLyricsShareFonts
+import top.iwesley.lyn.music.platform.rememberLyricsShareFontFamily
+import top.iwesley.lyn.music.platform.rememberPreparedPlaybackBackground
 import top.iwesley.lyn.music.ui.mainShellColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -601,7 +608,7 @@ fun LyricsShareOverlay(
     state: PlayerState,
     onPlayerIntent: (PlayerIntent) -> Unit,
     modifier: Modifier = Modifier,
-) {
+) = ProvideLyricsShareFonts {
     val presentation = currentPlayerPresentation()
     val semanticsLabel2 = uiString(Res.string.lyrics_share_clear_selection)
 
@@ -609,18 +616,29 @@ fun LyricsShareOverlay(
 
     val semanticsLabel4 = if (state.isShareSaving) uiString(Res.string.lyrics_share_saving_label) else uiString(Res.string.lyrics_share_save_locally)
 
-    val lyrics = state.lyrics ?: return
+    val lyrics = state.lyrics ?: return@ProvideLyricsShareFonts
     val shellColors = mainShellColors
     val previewBytes = state.sharePreviewBytes
-    val artworkCacheKey = state.snapshot.currentTrack?.let(::trackArtworkCacheKey)
-    val artworkPaletteBitmap = rememberPlatformArtworkBitmap(
-        locator = state.snapshot.currentDisplayArtworkLocator,
-        artworkCacheKey = artworkCacheKey,
-        maxDecodeSizePx = ArtworkDecodeSize.Palette,
+    val shareCardModel = state.shareCardModel
+    val artworkCacheKey = shareCardModel?.artworkCacheKey
+        ?: state.snapshot.currentTrack?.let(::trackArtworkCacheKey)
+    var isFullscreenPreviewVisible by remember { mutableStateOf(false) }
+    val fullscreenPreviewEnabled = shouldEnableLyricsShareFullscreen(
+        hasPreviewContent = state.shareCardModel != null && state.sharePreviewOverflow == null,
     )
-    val artworkBackgroundPalette = rememberPlaybackArtworkBackgroundPalette(
-        artworkBitmap = artworkPaletteBitmap,
-        enabled = state.selectedLyricsShareTemplate == LyricsShareTemplate.ARTWORK_TINT,
+    val showFullscreen = isFullscreenPreviewVisible && fullscreenPreviewEnabled
+    val fullscreenPainter = if (showFullscreen && previewBytes != null) {
+        key(state.lyricsShareSession) {
+            rememberLyricsShareFullscreenPainter(previewBytes, lyricsSharePreviewDecodeSize(fullscreen = true))
+        }
+    } else null
+    val preparedShareBackground = rememberPreparedPlaybackBackground(
+        locator = shareCardModel?.artworkLocator,
+        artworkCacheKey = artworkCacheKey,
+        enabled = state.selectedLyricsShareTemplate == LyricsShareTemplate.ARTWORK_TINT &&
+            shareCardModel != null &&
+            (previewBytes == null || (showFullscreen && fullscreenPainter == null)) &&
+            state.sharePreviewOverflow == null,
     )
     val visibleShareLyricsLines = remember(lyrics) {
         buildVisiblePlayerLyricsLines(lyrics)
@@ -634,18 +652,15 @@ fun LyricsShareOverlay(
     val primaryTextColor = MaterialTheme.colorScheme.onSurface
     val secondaryTextColor = shellColors.secondaryText
     val bannerMessage = state.sharePreviewError ?: state.shareMessage
-    val exportActionsEnabled = isLyricsShareCopyMenuEnabled(
+    val copyMenuEnabled = isLyricsShareCopyMenuEnabled(
         selectedLineCount = state.selectedLyricsLineIndices.size,
         isSaving = state.isShareSaving,
         isCopying = state.isShareCopying,
     )
-    var isFullscreenPreviewVisible by remember { mutableStateOf(false) }
+    val imageActionsEnabled = copyMenuEnabled && state.sharePreviewOverflow == null
     var isCopyMenuExpanded by rememberSaveable { mutableStateOf(false) }
-    val fullscreenPreviewEnabled = shouldEnableLyricsShareFullscreen(
-        hasPreviewContent = state.shareCardModel != null,
-    )
-    LaunchedEffect(exportActionsEnabled) {
-        if (!exportActionsEnabled) {
+    LaunchedEffect(copyMenuEnabled) {
+        if (!copyMenuEnabled) {
             isCopyMenuExpanded = false
         }
     }
@@ -788,7 +803,7 @@ fun LyricsShareOverlay(
                                 state = state,
                                 previewBytes = previewBytes,
                                 artworkCacheKey = artworkCacheKey,
-                                artworkBackgroundPalette = artworkBackgroundPalette,
+                                preparedShareBackground = preparedShareBackground,
                                 fullscreenEnabled = fullscreenPreviewEnabled,
                                 onOpenFullscreen = { isFullscreenPreviewVisible = true },
                                 modifier = Modifier
@@ -807,7 +822,7 @@ fun LyricsShareOverlay(
                                 state = state,
                                 previewBytes = previewBytes,
                                 artworkCacheKey = artworkCacheKey,
-                                artworkBackgroundPalette = artworkBackgroundPalette,
+                                preparedShareBackground = preparedShareBackground,
                                 fullscreenEnabled = fullscreenPreviewEnabled,
                                 onOpenFullscreen = { isFullscreenPreviewVisible = true },
                                 modifier = Modifier
@@ -873,7 +888,8 @@ fun LyricsShareOverlay(
                                 )
                             }
                             LyricsShareCopyMenuButton(
-                                enabled = exportActionsEnabled,
+                                enabled = copyMenuEnabled,
+                                imageEnabled = imageActionsEnabled,
                                 isCopying = state.isShareCopying,
                                 expanded = isCopyMenuExpanded,
                                 onExpandedChange = { isCopyMenuExpanded = it },
@@ -887,7 +903,7 @@ fun LyricsShareOverlay(
                             )
                             Button(
                                 onClick = { onPlayerIntent(PlayerIntent.SaveLyricsShareImage) },
-                                enabled = exportActionsEnabled,
+                                enabled = imageActionsEnabled,
                                 modifier = Modifier
                                     .weight(1f)
                                     .semantics { contentDescription = semanticsLabel4 },
@@ -943,7 +959,8 @@ fun LyricsShareOverlay(
                             }
                             Spacer(Modifier.width(10.dp))
                             LyricsShareCopyMenuButton(
-                                enabled = exportActionsEnabled,
+                                enabled = copyMenuEnabled,
+                                imageEnabled = imageActionsEnabled,
                                 isCopying = state.isShareCopying,
                                 expanded = isCopyMenuExpanded,
                                 onExpandedChange = { isCopyMenuExpanded = it },
@@ -953,7 +970,7 @@ fun LyricsShareOverlay(
                             Spacer(Modifier.width(10.dp))
                             Button(
                                 onClick = { onPlayerIntent(PlayerIntent.SaveLyricsShareImage) },
-                                enabled = exportActionsEnabled,
+                                enabled = imageActionsEnabled,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.primary,
                                     contentColor = MaterialTheme.colorScheme.onPrimary,
@@ -968,12 +985,12 @@ fun LyricsShareOverlay(
                 }
             }
         }
-        if (isFullscreenPreviewVisible && fullscreenPreviewEnabled) {
+        if (showFullscreen) {
             LyricsShareFullscreenPreviewOverlay(
                 state = state,
-                previewBytes = previewBytes,
+                painter = fullscreenPainter,
                 artworkCacheKey = artworkCacheKey,
-                artworkBackgroundPalette = artworkBackgroundPalette,
+                preparedShareBackground = preparedShareBackground,
                 onDismiss = { isFullscreenPreviewVisible = false },
                 modifier = Modifier.fillMaxSize(),
             )
@@ -984,6 +1001,7 @@ fun LyricsShareOverlay(
 @Composable
 private fun LyricsShareCopyMenuButton(
     enabled: Boolean,
+    imageEnabled: Boolean,
     isCopying: Boolean,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
@@ -1026,17 +1044,16 @@ private fun LyricsShareCopyMenuButton(
             tonalElevation = 0.dp,
         ) {
             DropdownMenuItem(
+                enabled = imageEnabled,
                 text = {
                     Text(
                         lyricsShareCopyMenuLabels().first(),
-                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 },
                 leadingIcon = {
                     Icon(
                         imageVector = Icons.Rounded.ContentCopy,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 },
                 onClick = {
@@ -1286,12 +1303,12 @@ private fun LyricsShareFontMenuList(
                 .padding(end = if (shouldShowIndexBar) LyricsShareFontMenuIndexReservedPadding else 0.dp),
         ) {
             availableFonts.forEach { option ->
-                val previewFontFamily = lyricsSharePreviewFontFamily(
+                val previewFontFamily = rememberLyricsShareFontFamily(
                     fontKey = option.fontKey,
                     displayName = option.uiDisplayName(),
                     fontFilePath = option.fontFilePath,
                 )
-                val isSelected = option.fontKey == selectedFontKey
+                val isSelected = option.fontKey.equals(selectedFontKey, ignoreCase = true)
                 DropdownMenuItem(
                     modifier = Modifier.height(LyricsShareFontMenuItemHeight),
                     text = {
@@ -1718,7 +1735,7 @@ private fun LyricsSharePreviewPane(
     state: PlayerState,
     previewBytes: ByteArray?,
     artworkCacheKey: String?,
-    artworkBackgroundPalette: PlaybackArtworkBackgroundColors?,
+    preparedShareBackground: PreparedPlaybackBackgroundState,
     fullscreenEnabled: Boolean,
     onOpenFullscreen: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1762,10 +1779,10 @@ private fun LyricsSharePreviewPane(
                     Modifier.fillMaxSize()
                 }
                 LyricsSharePreviewContent(
-                    shareCardModel = shareCardModel,
+                    state = state,
                     previewBytes = previewBytes,
                     artworkCacheKey = artworkCacheKey,
-                    artworkBackgroundPalette = artworkBackgroundPalette,
+                    preparedShareBackground = preparedShareBackground,
                     modifier = previewModifier,
                 )
                 if (state.isShareRendering && shareCardModel != null) {
@@ -1780,19 +1797,31 @@ private fun LyricsSharePreviewPane(
     }
 }
 
+internal fun lyricsSharePreviewDecodeSize(fullscreen: Boolean): Int =
+    if (fullscreen) 2048 else ArtworkDecodeSize.Preview
+
 @Composable
 private fun LyricsSharePreviewContent(
-    shareCardModel: LyricsShareCardModel?,
+    state: PlayerState,
     previewBytes: ByteArray?,
     artworkCacheKey: String?,
-    artworkBackgroundPalette: PlaybackArtworkBackgroundColors?,
+    preparedShareBackground: PreparedPlaybackBackgroundState,
     modifier: Modifier = Modifier,
+    fullscreen: Boolean = false,
 ) {
+    val shareCardModel = state.shareCardModel
+    val overflow = state.sharePreviewOverflow
     Box(
         modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
         when {
+            overflow != null -> Text(
+                text = overflow.displayText(),
+                textAlign = TextAlign.Center,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+
             shareCardModel == null -> {
                 EmptyStateCard(
                     title = uiString(Res.string.lyrics_share_select_lyrics),
@@ -1807,27 +1836,47 @@ private fun LyricsSharePreviewContent(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(RoundedCornerShape(22.dp)),
-                    maxDecodeSizePx = ArtworkDecodeSize.Preview,
+                    maxDecodeSizePx = lyricsSharePreviewDecodeSize(fullscreen),
                     retainPreviousWhileLoading = true,
                     contentScale = ContentScale.Fit,
                 )
             }
 
             else -> {
+                val previewFontFamily = rememberLyricsShareFontFamily(
+                    fontKey = shareCardModel.fontKey,
+                    displayName = shareCardModel.fontKey,
+                    fontFilePath = state.selectedLyricsShareFontFilePath,
+                )
                 when (shareCardModel.template) {
                     LyricsShareTemplate.NOTE -> LyricsShareNoteCard(
                         model = shareCardModel,
+                        previewFontFamily = previewFontFamily,
                         artworkCacheKey = artworkCacheKey,
                         modifier = Modifier.fillMaxWidth(),
                     )
 
-                    LyricsShareTemplate.ARTWORK_TINT -> LyricsShareArtworkTintCard(
-                        model = shareCardModel,
-                        artworkCacheKey = artworkCacheKey,
-                        artworkBackgroundPalette = artworkBackgroundPalette
-                            ?: shareCardModel.artworkBackgroundPalette?.toPlaybackArtworkBackgroundColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    LyricsShareTemplate.ARTWORK_TINT -> {
+                        val artworkTintPlaceholderModifier = if (!fullscreen) {
+                            Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+                        Box(
+                            modifier = artworkTintPlaceholderModifier,
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LyricsShareArtworkTintCard(
+                                model = shareCardModel,
+                                previewFontFamily = previewFontFamily,
+                                artworkCacheKey = artworkCacheKey,
+                                preparedBackground = preparedShareBackground,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1837,13 +1886,13 @@ private fun LyricsSharePreviewContent(
 @Composable
 private fun LyricsShareFullscreenPreviewOverlay(
     state: PlayerState,
-    previewBytes: ByteArray?,
+    painter: Painter?,
     artworkCacheKey: String?,
-    artworkBackgroundPalette: PlaybackArtworkBackgroundColors?,
+    preparedShareBackground: PreparedPlaybackBackgroundState,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val shareCardModel = state.shareCardModel ?: return
+    if (state.shareCardModel == null) return
     val contentInteractionSource = remember { MutableInteractionSource() }
     val scrollState = rememberScrollState()
     PlatformBackHandler(onBack = onDismiss)
@@ -1864,15 +1913,15 @@ private fun LyricsShareFullscreenPreviewOverlay(
                     onClick = onDismiss,
                 ),
         ) {
-            if (previewBytes != null) {
-                LyricsSharePreviewContent(
-                    shareCardModel = shareCardModel,
-                    previewBytes = previewBytes,
-                    artworkCacheKey = artworkCacheKey,
-                    artworkBackgroundPalette = artworkBackgroundPalette,
+            if (painter != null) {
+                Image(
+                    painter = painter,
+                    contentDescription = uiString(Res.string.lyrics_share_preview_description),
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(top = 28.dp, bottom = 12.dp),
+                        .padding(top = 28.dp, bottom = 12.dp)
+                        .clip(RoundedCornerShape(22.dp)),
+                    contentScale = ContentScale.Fit,
                 )
             } else {
                 Column(
@@ -1884,13 +1933,14 @@ private fun LyricsShareFullscreenPreviewOverlay(
                     verticalArrangement = Arrangement.Center,
                 ) {
                     LyricsSharePreviewContent(
-                        shareCardModel = shareCardModel,
+                        state = state,
                         previewBytes = null,
                         artworkCacheKey = artworkCacheKey,
-                        artworkBackgroundPalette = artworkBackgroundPalette,
+                        preparedShareBackground = preparedShareBackground,
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 560.dp),
+                        fullscreen = true,
                     )
                 }
             }
@@ -1937,13 +1987,10 @@ private fun LyricsShareRenderingBadge(
 @Composable
 private fun LyricsShareNoteCard(
     model: LyricsShareCardModel,
+    previewFontFamily: FontFamily?,
     artworkCacheKey: String?,
     modifier: Modifier = Modifier,
 ) {
-    val previewFontFamily = lyricsSharePreviewFontFamily(
-        fontKey = model.fontKey,
-        displayName = model.fontKey,
-    )
     val primaryTextColor = Color(0xFF3C2E24)
     val footerTextColor = composeColorFromArgb(LyricsShareCardSpec.TEXT_FOOTER_ARGB)
     val secondaryTextColor = Color(0xFF70584B)
@@ -2013,131 +2060,151 @@ private fun LyricsShareNoteCard(
 @Composable
 private fun LyricsShareArtworkTintCard(
     model: LyricsShareCardModel,
+    previewFontFamily: FontFamily?,
     artworkCacheKey: String?,
-    artworkBackgroundPalette: PlaybackArtworkBackgroundColors?,
+    preparedBackground: PreparedPlaybackBackgroundState,
     modifier: Modifier = Modifier,
 ) {
-    val previewFontFamily = lyricsSharePreviewFontFamily(
-        fontKey = model.fontKey,
-        displayName = model.fontKey,
-    )
-    val defaultBackgroundColor = composeColorFromArgb(LyricsShareArtworkTintSpec.DEFAULT_BACKGROUND_ARGB)
-    val backgroundColor = artworkBackgroundPalette?.baseColor ?: defaultBackgroundColor
-    val primaryBackgroundColor = artworkBackgroundPalette?.primaryColor ?: Color.Transparent
-    val secondaryBackgroundColor = artworkBackgroundPalette?.secondaryColor ?: Color.Transparent
-    val tertiaryBackgroundColor = artworkBackgroundPalette?.tertiaryColor ?: Color.Transparent
+    val spec = when (preparedBackground) {
+        is PreparedPlaybackBackgroundState.Ready -> preparedBackground.lyricsShareSpec
+        is PreparedPlaybackBackgroundState.Fallback -> preparedBackground.lyricsShareSpec
+        PreparedPlaybackBackgroundState.Loading -> DEFAULT_LYRICS_SHARE_ARTWORK_BACKGROUND_SPEC
+    }
+    val blurredBitmap = when (preparedBackground) {
+        is PreparedPlaybackBackgroundState.Ready -> preparedBackground.blurredBitmap
+        is PreparedPlaybackBackgroundState.Fallback -> preparedBackground.blurredBitmap
+        PreparedPlaybackBackgroundState.Loading -> null
+    }
+    val nativeHandle = when (preparedBackground) {
+        is PreparedPlaybackBackgroundState.Ready -> preparedBackground.nativeHandle
+        is PreparedPlaybackBackgroundState.Fallback -> preparedBackground.nativeHandle
+        PreparedPlaybackBackgroundState.Loading -> null
+    }
+    val baseColor = composeColorFromArgb(spec.baseColorArgb)
+    val fallbackPrimaryColor = composeColorFromArgb(spec.fallbackPrimaryArgb)
+    val fallbackSecondaryColor = composeColorFromArgb(spec.fallbackSecondaryArgb)
     val primaryTextColor = composeColorFromArgb(LyricsShareArtworkTintSpec.TEXT_PRIMARY_ARGB)
     val footerTextColor = composeColorFromArgb(LyricsShareArtworkTintSpec.TEXT_FOOTER_ARGB)
     val secondaryTextColor = composeColorFromArgb(LyricsShareArtworkTintSpec.TEXT_SECONDARY_ARGB)
+    val estimatedHeightRatio = remember(model.lyricsLines) {
+        LyricsShareArtworkTintSpec.estimateImageHeightPx(model.lyricsLines).toFloat() /
+            LyricsShareArtworkTintSpec.IMAGE_WIDTH_PX.toFloat()
+    }
     Card(
         modifier = modifier,
         shape = RoundedCornerShape(30.dp),
-        colors = CardDefaults.cardColors(containerColor = backgroundColor),
+        colors = CardDefaults.cardColors(containerColor = baseColor),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(backgroundColor)
-                .padding(horizontal = 28.dp, vertical = 30.dp),
-        ) {
-            Canvas(
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val minCardHeight = maxWidth * estimatedHeightRatio
+            Box(
                 modifier = Modifier
-                    .matchParentSize()
-                    .clip(RoundedCornerShape(26.dp)),
+                    .fillMaxWidth()
+                    .heightIn(min = minCardHeight),
             ) {
-                val radius = maxOf(size.width, size.height)
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            primaryBackgroundColor.copy(alpha = 0.58f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.06f, size.height * 0.72f),
-                        radius = radius * 0.82f,
-                    ),
-                )
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            secondaryBackgroundColor.copy(alpha = 0.48f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.98f, size.height * 0.16f),
-                        radius = radius * 0.76f,
-                    ),
-                )
-                drawRect(
-                    brush = Brush.radialGradient(
-                        colors = listOf(
-                            tertiaryBackgroundColor.copy(alpha = 0.36f),
-                            Color.Transparent,
-                        ),
-                        center = Offset(size.width * 0.52f, size.height * 0.48f),
-                        radius = radius * 0.64f,
-                    ),
-                )
-                drawRect(
-                    brush = Brush.linearGradient(
-                        colors = listOf(
-                            Color.Transparent,
-                            secondaryBackgroundColor.copy(alpha = 0.24f),
-                            Color.Transparent,
-                        ),
-                        start = Offset.Zero,
-                        end = Offset(size.width, size.height),
-                    ),
-                )
-                drawRect(color = Color.Black.copy(alpha = 0.32f))
-            }
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.Start,
-                verticalArrangement = Arrangement.spacedBy(20.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .padding(top = 4.dp)
-                        .size(108.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color.White.copy(alpha = 0.10f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(24.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LynArtworkImage(
-                        artworkLocator = model.artworkLocator,
-                        contentDescription = null,
-                        artworkCacheKey = artworkCacheKey,
-                        modifier = Modifier.fillMaxSize(),
-                        maxDecodeSizePx = ArtworkDecodeSize.Preview,
-                        retainPreviousWhileLoading = true,
-                        contentScale = ContentScale.Crop,
-                    )
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(LyricsShareArtworkTintSpec.LYRICS_PREVIEW_LINE_GAP_DP.dp)) {
-                    model.lyricsLines.forEach { line ->
-                        Text(
-                            text = line,
-                            style = MaterialTheme.typography.headlineSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = primaryTextColor,
-                            fontFamily = previewFontFamily,
+                Canvas(modifier = Modifier.matchParentSize()) {
+                    if (blurredBitmap != null) {
+                        drawPreparedPlaybackBackgroundWithFallback(
+                            blurredBitmap = blurredBitmap,
+                            nativeHandle = nativeHandle,
+                            baseColor = baseColor,
+                            coverAlpha = spec.coverAlpha,
+                            artworkScale = 1.08f,
+                            uniformScrimAlpha = spec.uniformScrimAlpha,
+                            topScrimAlpha = spec.topScrimAlpha,
+                            middleScrimAlpha = spec.middleScrimAlpha,
+                            bottomScrimAlpha = spec.bottomScrimAlpha,
                         )
+                    } else {
+                        drawRect(color = baseColor)
+                        val radius = maxOf(size.width, size.height)
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(fallbackPrimaryColor.copy(alpha = 0.42f), Color.Transparent),
+                                center = Offset(size.width * 0.16f, size.height * 0.70f),
+                                radius = radius * 0.80f,
+                            ),
+                        )
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(fallbackSecondaryColor.copy(alpha = 0.34f), Color.Transparent),
+                                center = Offset(size.width * 0.88f, size.height * 0.22f),
+                                radius = radius * 0.72f,
+                            ),
+                        )
+                        drawRect(color = Color.Black.copy(alpha = spec.uniformScrimAlpha))
+                        val upperMidScrim = spec.topScrimAlpha + (spec.middleScrimAlpha - spec.topScrimAlpha) * 0.56f
+                        val smoothMidScrim = spec.middleScrimAlpha + (spec.bottomScrimAlpha - spec.middleScrimAlpha) * 0.06f
+                        val lowerMidScrim = spec.middleScrimAlpha + (spec.bottomScrimAlpha - spec.middleScrimAlpha) * 0.52f
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0.0f to Color.Black.copy(alpha = spec.topScrimAlpha),
+                                0.28f to Color.Black.copy(alpha = upperMidScrim),
+                                0.52f to Color.Black.copy(alpha = smoothMidScrim),
+                                0.76f to Color.Black.copy(alpha = lowerMidScrim),
+                                1.0f to Color.Black.copy(alpha = spec.bottomScrimAlpha),
+                                startY = 0f,
+                                endY = size.height,
+                            ),
+                        )
+                        drawPlaybackBackgroundDither()
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = buildLyricsShareTitleArtistLine(model.title, model.artistName).displayText(),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = footerTextColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    fontFamily = previewFontFamily,
-                )
-                Spacer(Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 28.dp, vertical = 30.dp),
+                    horizontalAlignment = Alignment.Start,
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .size(108.dp)
+                            .clip(RoundedCornerShape(24.dp))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(24.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LynArtworkImage(
+                            artworkLocator = model.artworkLocator,
+                            contentDescription = null,
+                            artworkCacheKey = artworkCacheKey,
+                            modifier = Modifier.fillMaxSize(),
+                            maxDecodeSizePx = ArtworkDecodeSize.Preview,
+                            retainPreviousWhileLoading = true,
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(LyricsShareArtworkTintSpec.LYRICS_PREVIEW_LINE_GAP_DP.dp)) {
+                        model.lyricsLines.forEach { line ->
+                            Text(
+                                text = line,
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = primaryTextColor,
+                                fontFamily = previewFontFamily,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = buildLyricsShareTitleArtistLine(model.title, model.artistName).displayText(),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = footerTextColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        fontFamily = previewFontFamily,
+                    )
+                    Spacer(Modifier.height(36.dp))
+                }
                 Box(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(bottom = 24.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -2150,15 +2217,6 @@ private fun LyricsShareArtworkTintCard(
             }
         }
     }
-}
-
-private fun PlaybackArtworkBackgroundPalette.toPlaybackArtworkBackgroundColors(): PlaybackArtworkBackgroundColors {
-    return PlaybackArtworkBackgroundColors(
-        baseColor = composeColorFromArgb(baseColorArgb),
-        primaryColor = composeColorFromArgb(primaryColorArgb),
-        secondaryColor = composeColorFromArgb(secondaryColorArgb),
-        tertiaryColor = composeColorFromArgb(tertiaryColorArgb),
-    )
 }
 
 @Composable

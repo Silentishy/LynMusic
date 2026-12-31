@@ -16,6 +16,7 @@
     <string name="player_feature_not_enabled">未開啓</string>
     <string name="player_offline_downloads_title">離線下載</string>
     <string name="player_queue_empty_hint">從曲庫或喜歡頁播放歌曲後，這裡會顯示當前隊列。</string>
+    <string name="player_queue_locate_current">定位當前</string>
     <string name="player_playing_track_badge"> · 正在播放</string>
     <string name="player_playing_status">正在播放</string>
     <string name="player_preparing_lyrics">正在準備歌詞</string>
@@ -24,6 +25,7 @@
     <string name="cast_search_again_action">重新搜索</string>
     <string name="cast_searching_devices_status">正在搜索設備</string>
     <string name="player_sleep_timer_stop_time">選擇關閉時間</string>
+    <string name="player_playback_speed">播放速度</string>
     <string name="player_sleep_timer_title">定時關閉</string>
     <string name="player_sound_settings_title">音效調節</string>
     <string name="common_start">開始</string>
@@ -32,4 +34,17 @@
     <string name="player_restoring_playback_description">播放隊列和進度會在後台繼續加載。</string>
     <string name="player_sleep_timer_scheduled">已定時 %1$s</string>
     <string name="player_sleep_timer_disable">關閉定時</string>
+    <string name="player_toolbar_title">播放頁工具列</string>
+    <string name="player_toolbar_hint">自訂手機直向播放頁的快捷操作。</string>
+    <string name="player_toolbar_simple">簡潔工具列</string>
+    <string name="player_toolbar_double">雙排工具列</string>
+    <string name="player_toolbar_edit">自訂快捷按鈕</string>
+    <string name="player_toolbar_reset">恢復預設</string>
+    <string name="player_toolbar_selected">已加入 %1$d/%2$d</string>
+    <string name="player_toolbar_drag_hint">拖曳右側控點調整排列順序。</string>
+    <string name="player_toolbar_available">可加入</string>
+    <string name="player_toolbar_add">加入%1$s</string>
+    <string name="player_toolbar_remove">移除%1$s</string>
+    <string name="player_toolbar_move_up">上移</string>
+    <string name="player_toolbar_move_down">下移</string>
 </resources>

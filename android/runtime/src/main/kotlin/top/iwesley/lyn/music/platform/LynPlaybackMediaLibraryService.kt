@@ -32,8 +32,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -55,11 +58,13 @@ import top.iwesley.lyn.music.core.model.warn
 import top.iwesley.lyn.music.core.model.withSecureInMemoryCache
 import top.iwesley.lyn.music.data.db.LynMusicDatabase
 import top.iwesley.lyn.music.data.db.PlaylistTrackEntity
+import top.iwesley.lyn.music.data.repository.DefaultLyricsRepository
 import top.iwesley.lyn.music.data.repository.DefaultPlaybackRepository
 import top.iwesley.lyn.music.data.repository.EmbyPlaybackStatsReporter
 import top.iwesley.lyn.music.data.repository.FnMusicPlaybackStatsReporter
 import top.iwesley.lyn.music.data.repository.LocalPlaybackStatsReporter
 import top.iwesley.lyn.music.data.repository.NavidromePlaybackStatsReporter
+import top.iwesley.lyn.music.data.repository.PlaybackHydrationResult
 import top.iwesley.lyn.music.data.repository.PlaybackRepository
 import top.iwesley.lyn.music.data.repository.effectiveArtworkOverridesByTrackId
 import top.iwesley.lyn.music.data.repository.toDomain
@@ -90,11 +95,22 @@ class LynPlaybackMediaLibraryService : MediaLibraryService() {
     }
 }
 
+internal class ServicePlaybackRepository(
+    private val delegate: PlaybackRepository,
+    private val serviceScope: CoroutineScope,
+    val lyrics: StateFlow<PlaybackLyrics>,
+) : PlaybackRepository by delegate {
+    // Recreating the Activity cancels its wait, not the service's in-flight queue restore.
+    override suspend fun hydratePersistedQueueIfNeeded(): PlaybackHydrationResult =
+        serviceScope.async(Dispatchers.Default) { delegate.hydratePersistedQueueIfNeeded() }.await()
+}
+
 @OptIn(UnstableApi::class)
 private class LynPlaybackServiceRuntime private constructor(
     private val service: MediaLibraryService,
     private val database: LynMusicDatabase,
-    val repository: PlaybackRepository,
+    val repository: ServicePlaybackRepository,
+    private val preferencesStore: AndroidAppPreferencesStore,
     private val gateway: AndroidPlaybackGateway,
     val logger: DiagnosticLogger,
     private val artworkCacheStore: ArtworkCacheStore,
@@ -109,6 +125,7 @@ private class LynPlaybackServiceRuntime private constructor(
         playFromMediaId = ::playFromMediaId,
         navidromeBufferPositionMs = { gateway.navidromeBufferPositionMs },
         navidromeAwaitingPosition = gateway.navidromeAwaitingPosition,
+        notificationLyrics = repository.lyrics.forNotifications(preferencesStore.showNotificationLyrics),
     )
 
     val session: MediaLibrarySession = MediaLibrarySession.Builder(
@@ -145,6 +162,7 @@ private class LynPlaybackServiceRuntime private constructor(
             repository.close()
         }
         serviceScope.cancel()
+        preferencesStore.close()
     }
 
     private fun buildSessionActivityPendingIntent(context: Context): PendingIntent? {
@@ -302,10 +320,33 @@ private class LynPlaybackServiceRuntime private constructor(
                 ),
                 hydrateImmediately = false,
             )
+            val lyrics = sharePlaybackLyrics(serviceScope, repository.snapshot, logger) {
+                DefaultLyricsRepository(
+                    database = database,
+                    httpClient = navidromeHttpClient,
+                    secureCredentialStore = secureStore,
+                    audioTagGateway = AndroidAudioTagGateway(
+                        context = appContext,
+                        database = database,
+                        secureCredentialStore = secureStore,
+                        logger = logger,
+                    ),
+                    sameNameLyricsFileGateway = AndroidSameNameLyricsFileGateway(
+                        context = appContext,
+                        database = database,
+                        secureCredentialStore = secureStore,
+                        logger = logger,
+                    ),
+                    artworkCacheStore = artworkCacheStore,
+                    logger = logger,
+                    addressSelector = remoteSourceAddressSelector,
+                )
+            }
             return LynPlaybackServiceRuntime(
                 service = service,
                 database = database,
-                repository = repository,
+                repository = ServicePlaybackRepository(repository, serviceScope, lyrics),
+                preferencesStore = preferencesStore,
                 gateway = gateway,
                 logger = logger,
                 artworkCacheStore = artworkCacheStore,
@@ -423,7 +464,9 @@ internal class LynMediaSessionPlayer(
     private val playFromMediaId: suspend (String) -> Unit,
     private val navidromeBufferPositionMs: () -> Long?,
     private val navidromeAwaitingPosition: StateFlow<Boolean>,
+    notificationLyrics: Flow<PlaybackLyrics> = emptyFlow(),
 ) : ForwardingSimpleBasePlayer(player) {
+    private var lyrics = PlaybackLyrics()
     private var observedArtworkCacheKey: String? = null
     private var artworkVersion = 0L
     private var artworkVersionJob: Job? = null
@@ -432,6 +475,15 @@ internal class LynMediaSessionPlayer(
     private var applicationError: PlaybackException? = null
 
     init {
+        serviceScope.launch {
+            notificationLyrics.collect { next ->
+                // A preference, lookup or calibration can change even while playback is paused.
+                val snapshot = repository.snapshot.value
+                val previous = lyrics.notificationLine(snapshot)
+                lyrics = next
+                if (previous != next.notificationLine(snapshot)) invalidateState()
+            }
+        }
         serviceScope.launch {
             combine(repository.snapshot, navidromeAwaitingPosition) { snapshot, awaitingPosition ->
                 snapshot to awaitingPosition
@@ -485,7 +537,7 @@ internal class LynMediaSessionPlayer(
             }
             .build()
         val metadata = snapshot.toMedia3SessionMetadata(artworkVersion)
-        val playlist = snapshot.toMedia3SessionPlaylist(artworkVersion)
+        val playlist = snapshot.toMedia3SessionPlaylist(artworkVersion, lyrics.notificationLine(snapshot))
         val navidromeBuffer = navidromeBufferPositionMs()
         val hasApplicationError = !snapshot.errorMessage.isNullOrBlank() || snapshot.errorText != null
         val errorKey = if (navidromeBuffer != null && !snapshot.isPlaying && hasApplicationError) {
@@ -947,6 +999,7 @@ private data class Media3SessionWindowItemKey(
 @OptIn(UnstableApi::class)
 private fun PlaybackSnapshot.toMedia3SessionPlaylist(
     artworkVersion: Long,
+    notificationLine: String?,
 ): Media3SessionPlaylist {
     val playlist = ImmutableList.builder<SimpleBasePlayer.MediaItemData>()
     var currentMediaItemIndex = C.INDEX_UNSET
@@ -961,6 +1014,17 @@ private fun PlaybackSnapshot.toMedia3SessionPlaylist(
         } else {
             track.toMedia3TrackMetadata(artworkVersion = 0L)
         }
+        // Only the current item's dynamic metadata should reach the system as lyrics.
+        val displayMetadata = if (isCurrent && notificationLine != null) {
+            val title = metadata.title ?: track.title
+            val artist = metadata.artist
+            metadata.buildUpon()
+                .setTitle(notificationLine)
+                .setArtist(if (artist.isNullOrBlank()) title else "$title · $artist")
+                .build()
+        } else {
+            metadata
+        }
         val durationMs = when {
             isCurrent && this.durationMs > 0L -> this.durationMs
             track.durationMs > 0L -> track.durationMs
@@ -974,7 +1038,7 @@ private fun PlaybackSnapshot.toMedia3SessionPlaylist(
                         metadata = metadata,
                     ),
                 )
-                .setMediaMetadata(metadata)
+                .setMediaMetadata(displayMetadata)
                 .setDurationUs(durationMs.toMedia3DurationUs())
                 .setIsSeekable(if (isCurrent) canSeek else durationMs > 0L)
                 .build(),

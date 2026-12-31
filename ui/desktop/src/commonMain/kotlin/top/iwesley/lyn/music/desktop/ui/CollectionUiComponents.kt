@@ -637,6 +637,7 @@ internal fun TrackRow(
     var offlineVisible by remember(track.sourceId, track.id, menuContextKey, selectionMode) { mutableStateOf(false) }
     val canDownload = LocalOfflineDownloadUiState.current.onIntent != null && supportsOfflineDownload(track)
     val menuActions = trackListMenuActions(
+        onPlayNext = bindings.playNextAction(track),
         favorite = favorite,
         onSetFavorite = { value ->
             val action = bindings.onSetFavorite
@@ -1178,6 +1179,8 @@ internal fun SourceCard(
                     Text(state.source.label, fontWeight = FontWeight.Bold)
                     Text(
                         when (state.source.type) {
+                            top.iwesley.lyn.music.core.model.ImportSourceType.MEDIA_STORE ->
+                                uiString(Res.string.media_store_info)
                             top.iwesley.lyn.music.core.model.ImportSourceType.LOCAL_FOLDER ->
                                 displayLocalFolderReference(state.source.rootReference).displayText()
                             top.iwesley.lyn.music.core.model.ImportSourceType.SAMBA,

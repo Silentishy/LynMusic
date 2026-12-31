@@ -22,6 +22,54 @@ enum class NavidromeAudioQuality(
     Kbps128(128),
 }
 
+enum class PlayerToolbarMode { SIMPLE, DOUBLE }
+
+enum class PlayerToolbarAction(val id: String) {
+    DOWNLOAD("download"),
+    ADD_TO_PLAYLIST("add_to_playlist"),
+    SPEED("speed"),
+    SLEEP_TIMER("sleep_timer"),
+    CAST("cast"),
+    LYRICS_STYLE("lyrics_style"),
+    EQUALIZER("equalizer"),
+    ARTIST("artist"),
+    ALBUM("album"),
+}
+
+const val MAX_PLAYER_TOOLBAR_ACTIONS = 5
+
+data class PlayerToolbarPreferences(
+    val mode: PlayerToolbarMode = PlayerToolbarMode.SIMPLE,
+    val actions: List<PlayerToolbarAction> = DEFAULT_ACTIONS,
+) {
+    companion object {
+        val DEFAULT_ACTIONS = listOf(
+            PlayerToolbarAction.DOWNLOAD,
+            PlayerToolbarAction.ADD_TO_PLAYLIST,
+            PlayerToolbarAction.SPEED,
+            PlayerToolbarAction.SLEEP_TIMER,
+            PlayerToolbarAction.CAST,
+        )
+
+        fun parseActions(ids: String?): List<PlayerToolbarAction> =
+            ids.orEmpty().split(',')
+                .mapNotNull { id -> PlayerToolbarAction.entries.firstOrNull { it.id == id } }
+                .distinct()
+                .take(MAX_PLAYER_TOOLBAR_ACTIONS)
+                .ifEmpty { DEFAULT_ACTIONS }
+    }
+}
+
+interface PlayerToolbarPreferencesStore {
+    val playerToolbar: StateFlow<PlayerToolbarPreferences>
+    suspend fun setPlayerToolbar(preferences: PlayerToolbarPreferences)
+}
+
+object UnsupportedPlayerToolbarPreferencesStore : PlayerToolbarPreferencesStore {
+    override val playerToolbar: StateFlow<PlayerToolbarPreferences> = MutableStateFlow(PlayerToolbarPreferences())
+    override suspend fun setPlayerToolbar(preferences: PlayerToolbarPreferences) = Unit
+}
+
 enum class PlayerArtworkStyle {
     VINYL,
     HALF_RECORD,
@@ -32,7 +80,7 @@ val DEFAULT_NAVIDROME_WIFI_AUDIO_QUALITY: NavidromeAudioQuality = NavidromeAudio
 val DEFAULT_NAVIDROME_MOBILE_AUDIO_QUALITY: NavidromeAudioQuality = NavidromeAudioQuality.Kbps192
 const val DEFAULT_ANDROID_EXTENSION_DECODER_ENABLED: Boolean = false
 const val DEFAULT_MINIMIZE_WINDOW_ON_CLOSE: Boolean = true
-val DEFAULT_PLAYER_ARTWORK_STYLE: PlayerArtworkStyle = PlayerArtworkStyle.VINYL
+val DEFAULT_PLAYER_ARTWORK_STYLE: PlayerArtworkStyle = PlayerArtworkStyle.MINIMAL_COVER
 
 fun appDisplayScalePresetOrDefault(name: String?): AppDisplayScalePreset {
     return AppDisplayScalePreset.entries.firstOrNull { it.name == name } ?: AppDisplayScalePreset.Default
@@ -85,6 +133,12 @@ interface DesktopLyricsPreferencesStore {
     suspend fun setShowDesktopLyrics(enabled: Boolean)
 }
 
+interface NotificationLyricsPreferencesStore {
+    val showNotificationLyrics: StateFlow<Boolean>
+
+    suspend fun setShowNotificationLyrics(enabled: Boolean)
+}
+
 interface DesktopLyricsPositionPreferencesStore {
     val desktopLyricsPosition: StateFlow<DesktopLyricsPosition?>
 
@@ -103,10 +157,22 @@ interface AutoPlayOnStartupPreferencesStore {
     suspend fun setAutoPlayOnStartup(enabled: Boolean)
 }
 
+interface VolumeNormalizationPreferencesStore {
+    val volumeNormalization: StateFlow<Boolean>
+
+    suspend fun setVolumeNormalization(enabled: Boolean)
+}
+
 interface AutoOpenPlayerOnStartupPreferencesStore {
     val autoOpenPlayerOnStartup: StateFlow<Boolean>
 
     suspend fun setAutoOpenPlayerOnStartup(enabled: Boolean)
+}
+
+interface KeepScreenOnInPlayerPreferencesStore {
+    val keepScreenOnInPlayer: StateFlow<Boolean>
+
+    suspend fun setKeepScreenOnInPlayer(enabled: Boolean)
 }
 
 interface WindowClosePreferencesStore {
@@ -157,6 +223,11 @@ object UnsupportedCompactPlayerLyricsPreferencesStore : CompactPlayerLyricsPrefe
     }
 }
 
+object UnsupportedNotificationLyricsPreferencesStore : NotificationLyricsPreferencesStore {
+    override val showNotificationLyrics: StateFlow<Boolean> = MutableStateFlow(false)
+    override suspend fun setShowNotificationLyrics(enabled: Boolean) = Unit
+}
+
 object UnsupportedDesktopLyricsPreferencesStore : DesktopLyricsPreferencesStore {
     private val mutableShowDesktopLyrics = MutableStateFlow(false)
 
@@ -185,6 +256,16 @@ object UnsupportedAutoPlayOnStartupPreferencesStore : AutoPlayOnStartupPreferenc
     override suspend fun setAutoPlayOnStartup(enabled: Boolean) {
         mutableAutoPlayOnStartup.value = enabled
     }
+}
+
+object UnsupportedVolumeNormalizationPreferencesStore : VolumeNormalizationPreferencesStore {
+    override val volumeNormalization: StateFlow<Boolean> = MutableStateFlow(false)
+    override suspend fun setVolumeNormalization(enabled: Boolean) = Unit
+}
+
+object UnsupportedKeepScreenOnInPlayerPreferencesStore : KeepScreenOnInPlayerPreferencesStore {
+    override val keepScreenOnInPlayer: StateFlow<Boolean> = MutableStateFlow(false)
+    override suspend fun setKeepScreenOnInPlayer(enabled: Boolean) = Unit
 }
 
 object UnsupportedAutoOpenPlayerOnStartupPreferencesStore : AutoOpenPlayerOnStartupPreferencesStore {

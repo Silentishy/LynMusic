@@ -25,6 +25,7 @@ const val SYSTEM_LIKED_PLAYLIST_ID = "system-liked"
 
 enum class ImportSourceType {
     LOCAL_FOLDER,
+    MEDIA_STORE,
     SAMBA,
     WEBDAV,
     NAVIDROME,
@@ -91,6 +92,7 @@ data class Track(
     val albumId: String? = null,
     val artistId: String? = null,
     val remoteFavoriteHint: Boolean? = null,
+    val replayGain: ReplayGainInfo? = null,
 )
 
 data class RecentTrack(
@@ -282,6 +284,7 @@ data class ImportedTrackCandidate(
     val samplingRate: Int? = null,
     val bitRate: Int? = null,
     val channelCount: Int? = null,
+    val replayGain: ReplayGainInfo? = null,
 )
 
 data class ImportScanFailure(
@@ -307,12 +310,26 @@ data class ImportScanReport(
     val unreadableFolders: List<String> = emptyList(),
 )
 
+data class NavidromeSongStat(
+    val songId: String,
+    val albumId: String?,
+    val playCount: Int,
+    val lastPlayedAt: Long,
+)
+
+sealed interface NavidromeScanStats {
+    data class Complete(val songs: List<NavidromeSongStat>) : NavidromeScanStats
+    data object Invalid : NavidromeScanStats
+}
+
 data class ImportStreamingScanReport(
     val discoveredAudioFileCount: Int,
     val importedTrackCount: Int,
     val warnings: List<ImportScanWarning> = emptyList(),
     val failures: List<ImportScanFailure> = emptyList(),
     val totalTrackCount: Int? = null,
+    // Absent on legacy scans. An invalid snapshot must not trigger a second full fetch.
+    val navidromeStats: NavidromeScanStats? = null,
 )
 
 enum class ImportScanPhase {
@@ -580,6 +597,7 @@ data class PlatformCapabilities(
     val supportsAppDisplayScaleAdjustment: Boolean = false,
     val supportsAndroidExtensionDecoder: Boolean = false,
     val supportsDesktopLyrics: Boolean = false,
+    val supportsNotificationLyrics: Boolean = false,
     val supportsMenuBarLyricsControls: Boolean = false,
     val supportsEqualizer: Boolean = false,
     val supportsPlaybackBackgroundArtworkBlur: Boolean = true,
@@ -588,6 +606,7 @@ data class PlatformCapabilities(
     val supportsMacOsWindowCloseBehavior: Boolean = false,
     val supportsCustomDataLocation: Boolean = false,
     val supportsPlaybackProgressFlowerParticles: Boolean = true,
+    val supportsMediaStoreImport: Boolean = false,
 )
 
 data class PlatformDescriptor(
@@ -596,6 +615,7 @@ data class PlatformDescriptor(
 )
 
 interface ImportSourceGateway {
+    suspend fun requestMediaStorePermission(): Boolean = false
     suspend fun pickLocalFolder(): LocalFolderSelection?
     suspend fun pickLocalFolder(mode: LocalFolderPickerMode): LocalFolderSelection? {
         return pickLocalFolder()
